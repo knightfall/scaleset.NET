@@ -9,7 +9,8 @@ internal sealed partial class ScaleSetSessionRecovery(
     TimeProvider timeProvider,
     ScaleSetRuntimeTelemetry metrics,
     ILogger logger,
-    string scaleSetKey) : IMessageSessionClient
+    string scaleSetKey,
+    Action<bool> recordConnectivity) : IMessageSessionClient
 {
     private const int MaximumConsecutiveRetries = 3;
     private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromSeconds(30);
@@ -56,6 +57,10 @@ internal sealed partial class ScaleSetSessionRecovery(
             catch (Exception exception) when (_current is null && IsRetryable(exception, opening: true))
             {
                 failure = exception;
+            }
+            finally
+            {
+                recordConnectivity(false);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -113,6 +118,7 @@ internal sealed partial class ScaleSetSessionRecovery(
     {
         RunnerScaleSetMessage? message = await InvokeQueueAsync(
             session => session.GetMessageAsync(lastMessageId, maxCapacity, cancellationToken)).ConfigureAwait(false);
+        recordConnectivity(true);
         _madeProgress |= message is null;
         return message;
     }

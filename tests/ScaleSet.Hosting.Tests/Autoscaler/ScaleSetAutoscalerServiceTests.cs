@@ -31,6 +31,12 @@ public sealed class ScaleSetAutoscalerServiceTests
             runtime.RunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)));
         Assert.True(healthState.IsReady);
         Assert.True(healthState.IsLive);
+        Assert.Equal(keys, healthState.GetListenerHealth().Select(static listener => listener.ScaleSetKey));
+        Assert.All(healthState.GetListenerHealth(), static listener =>
+        {
+            Assert.False(listener.IsConnected);
+            Assert.Null(listener.LastSuccessfulPollAt);
+        });
 
         string[] events = timeline.ToArray();
         int firstRun = Array.FindIndex(events, static item => item.StartsWith("run:", StringComparison.Ordinal));
@@ -54,6 +60,33 @@ public sealed class ScaleSetAutoscalerServiceTests
         });
         Assert.DoesNotContain(events, static item => item.StartsWith("remove:", StringComparison.Ordinal));
         Assert.DoesNotContain(events, static item => item.StartsWith("delete-scale-set:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ListenerHealthReportsConfiguredKeysDuringStartupAndAcceptsCustomSources()
+    {
+        string[] keys = ["custom", "legacy"];
+        ConcurrentQueue<string> timeline = new();
+        AutoscalerOptions options = CreateOptions(keys);
+        AutoscalerHealthState health = new();
+        FakeRuntimeFactory factory = new(keys, timeline, key =>
+        {
+            Assert.Equal(keys, health.GetListenerHealth().Select(static listener => listener.ScaleSetKey));
+            Assert.All(health.GetListenerHealth(), static listener => Assert.False(listener.IsConnected));
+            return key == "custom" ? new HealthReportingRuntime(key, timeline) : new FakeRuntime(key, timeline);
+        });
+        using ScaleSetAutoscalerService service = new(options, new HostCapacityCoordinator(options.HostCapacity, options.ScaleSets),
+            factory, NullLogger<ScaleSetAutoscalerService>.Instance, health);
+        var token = TestContext.Current.CancellationToken;
+
+        await service.StartAsync(token);
+        await factory.AllRuntimesCreated.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        await Task.WhenAll(factory.Runtimes.Select(runtime => runtime.RunStarted.Task)).WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        Assert.Collection(health.GetListenerHealth(),
+            custom => Assert.Equal(new ScaleSetListenerHealth("custom", true, DateTimeOffset.UnixEpoch), custom),
+            legacy => Assert.Equal(new ScaleSetListenerHealth("legacy", false, null), legacy));
+        await service.StopAsync(token);
     }
 
     [Fact]
@@ -112,7 +145,8 @@ public sealed class ScaleSetAutoscalerServiceTests
         }).ToList(),
     };
 
-    private sealed class FakeRuntimeFactory(IReadOnlyList<string> keys, ConcurrentQueue<string> timeline) : IScaleSetRuntimeFactory
+    private sealed class FakeRuntimeFactory(IReadOnlyList<string> keys, ConcurrentQueue<string> timeline,
+        Func<string, FakeRuntime>? buildRuntime = null) : IScaleSetRuntimeFactory
     {
         public List<FakeRuntime> Runtimes { get; } = [];
 
@@ -125,7 +159,7 @@ public sealed class ScaleSetAutoscalerServiceTests
         {
             Assert.Contains(scaleSet.Key, keys);
             Assert.NotNull(capacityCoordinator);
-            FakeRuntime runtime = new(scaleSet.Key!, timeline);
+            FakeRuntime runtime = buildRuntime?.Invoke(scaleSet.Key!) ?? new FakeRuntime(scaleSet.Key!, timeline);
             Runtimes.Add(runtime);
             timeline.Enqueue($"create:{runtime.ScaleSetKey}");
             if (Runtimes.Count == keys.Count)
@@ -137,7 +171,7 @@ public sealed class ScaleSetAutoscalerServiceTests
         }
     }
 
-    private sealed class FakeRuntime(string scaleSetKey, ConcurrentQueue<string> timeline) : IScaleSetRuntime
+    private class FakeRuntime(string scaleSetKey, ConcurrentQueue<string> timeline) : IScaleSetRuntime
     {
         private int _stopCount;
         private int _disposeCount;
@@ -202,5 +236,11 @@ public sealed class ScaleSetAutoscalerServiceTests
             timeline.Enqueue($"dispose:{ScaleSetKey}");
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class HealthReportingRuntime(string key, ConcurrentQueue<string> timeline)
+        : FakeRuntime(key, timeline), IScaleSetListenerHealthSource
+    {
+        public ScaleSetListenerHealth ListenerHealth => new(ScaleSetKey, IsConnected: true, DateTimeOffset.UnixEpoch);
     }
 }

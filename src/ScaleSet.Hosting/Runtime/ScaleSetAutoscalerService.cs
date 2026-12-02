@@ -41,6 +41,7 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _healthState.MarkNotReady();
+        _healthState.InitializeListeners(_options.ScaleSets.Select(static scaleSet => scaleSet.Key!));
         try
         {
             foreach (ScaleSetOptions scaleSet in _options.ScaleSets)
@@ -85,7 +86,9 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
                 }
             }
 
-            foreach (IScaleSetRuntime runtime in SnapshotRuntimes())
+            IScaleSetRuntime[] runtimes = SnapshotRuntimes();
+            _healthState.TrackListeners(runtimes);
+            foreach (IScaleSetRuntime runtime in runtimes)
             {
                 lock (_runtimeSync)
                 {
