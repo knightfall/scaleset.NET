@@ -18,5 +18,6 @@ Readiness reports inventory initialization. The listener endpoint returns
 `200` once all scale sets have completed a successful poll on their current
 listener and `503` during startup, listener recovery, or shutdown. Its JSON
 includes each local scale-set key, connectivity, and its last successful poll
-time. An empty poll confirms connectivity. See the
+time. An empty poll confirms connectivity. Custom runtimes can report their
+status through `IScaleSetListenerHealthSource`. See the
 [configuration guide](../../docs/product/OBSERVABILITY-CONFIGURATION.md).

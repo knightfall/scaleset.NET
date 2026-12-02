@@ -403,7 +403,6 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
             }
             finally
             {
-                RecordListenerConnectivity(connected: false);
                 CompleteOperation(operation);
             }
         }

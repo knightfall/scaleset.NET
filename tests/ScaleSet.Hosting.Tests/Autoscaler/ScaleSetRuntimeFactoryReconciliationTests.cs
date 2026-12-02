@@ -16,6 +16,81 @@ namespace ScaleSet.Hosting.Tests.Autoscaler;
 public sealed partial class ScaleSetRuntimeFactoryTests
 {
     [Fact]
+    public async Task TerminalListenerFailureClearsHealthBeforeActiveReconciliationFinishes()
+    {
+        using TemporaryStateDirectory directory = new();
+        (AutoscalerOptions options, ScaleSetOptions scaleSet) = CreateOptions(directory.Path);
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = guard.Token;
+        PeriodicReconciliationClock clock = new();
+        TaskCompletionSource polling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<RunnerScaleSetMessage?> poll = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource reconciling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource reconciliationCanceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releaseReconciliation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int discoveries = 0;
+        int polls = 0;
+        FakeScaleSetRuntimeClient client = new()
+        {
+            RuntimeSession = new FakeRuntimeSession
+            {
+                Poll = cancellationToken =>
+                {
+                    if (++polls == 1)
+                    {
+                        return Task.FromResult<RunnerScaleSetMessage?>(null);
+                    }
+
+                    polling.TrySetResult();
+                    return poll.Task.WaitAsync(cancellationToken);
+                },
+                Close = _ => Task.CompletedTask,
+            },
+        };
+        FakeRunnerProvider provider = new()
+        {
+            OnDiscover = async cancellationToken =>
+            {
+                if (++discoveries > 1)
+                {
+                    await using var registration = cancellationToken.Register(() => reconciliationCanceled.TrySetResult());
+                    reconciling.TrySetResult();
+                    await releaseReconciliation.Task.WaitAsync(token);
+                }
+
+                return [];
+            },
+        };
+        await using var runtime = await CreateFactory(options, client, provider, timeProvider: clock)
+            .CreateAsync(scaleSet, new HostCapacityCoordinator(options.HostCapacity, options.ScaleSets), token);
+        var health = Assert.IsAssignableFrom<IScaleSetListenerHealthSource>(runtime);
+        await runtime.InitializeAsync(token);
+        Task run = runtime.RunAsync(token);
+        await polling.Task.WaitAsync(token);
+        var connected = health.ListenerHealth;
+        Assert.True(connected.IsConnected);
+        var timer = await clock.Timer.WaitAsync(token);
+        timer.Fire();
+        await reconciling.Task.WaitAsync(token);
+
+        var failure = new ScaleSetApiException("Synthetic permanent queue failure.", statusCode: 403);
+        try
+        {
+            poll.SetException(failure);
+            await reconciliationCanceled.Task.WaitAsync(token);
+            Assert.False(run.IsCompleted);
+            Assert.Equal(connected with { IsConnected = false }, health.ListenerHealth);
+        }
+        finally
+        {
+            releaseReconciliation.TrySetResult();
+        }
+
+        Assert.Same(failure, await Assert.ThrowsAsync<ScaleSetApiException>(() => run.WaitAsync(token)));
+    }
+
+    [Fact]
     public async Task ReconcileAsync_RetriesDiscoveryAndKeepsCapacityUntilOwnedRunnerIsGoneWithCurrentLease()
     {
         using TemporaryStateDirectory directory = new();

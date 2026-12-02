@@ -58,8 +58,11 @@ internal sealed partial class ScaleSetSessionRecovery(
             {
                 failure = exception;
             }
+            finally
+            {
+                recordConnectivity(false);
+            }
 
-            recordConnectivity(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (_madeProgress)
             {

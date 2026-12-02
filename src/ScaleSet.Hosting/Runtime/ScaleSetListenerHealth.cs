@@ -6,7 +6,9 @@ namespace ScaleSet.Hosting.Runtime;
 /// <param name="LastSuccessfulPollAt">The most recent successful poll, including one that returned no messages.</param>
 public sealed record ScaleSetListenerHealth(string ScaleSetKey, bool IsConnected, DateTimeOffset? LastSuccessfulPollAt);
 
-internal interface IScaleSetListenerHealthSource
+/// <summary>Allows a custom scale-set runtime to supply listener health to the autoscaler service.</summary>
+public interface IScaleSetListenerHealthSource
 {
+    /// <summary>Gets a thread-safe snapshot for the runtime's local scale-set key.</summary>
     ScaleSetListenerHealth ListenerHealth { get; }
 }
