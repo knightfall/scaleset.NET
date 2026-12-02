@@ -818,6 +818,73 @@ public sealed partial class ScaleSetRuntimeFactoryTests
     }
 
     [Fact]
+    public async Task ListenerHealthTracksSuccessfulPollsAcrossRecoveryAndShutdown()
+    {
+        using TemporaryStateDirectory directory = new();
+        (AutoscalerOptions options, ScaleSetOptions scaleSet) = CreateRecoveryOptions(directory.Path);
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        BackoffClock clock = new();
+        TaskCompletionSource openStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IMessageSession> opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Channel<TaskCompletionSource<RunnerScaleSetMessage?>> polls = Channel.CreateUnbounded<TaskCompletionSource<RunnerScaleSetMessage?>>();
+        FakeRuntimeSession initial = new() { Poll = PollAsync, Close = _ => Task.CompletedTask };
+        FakeRuntimeSession replacement = new() { Poll = PollAsync, Close = _ => Task.CompletedTask };
+        FakeScaleSetRuntimeClient client = new()
+        {
+            OnOpen = (attempt, cancellationToken) =>
+            {
+                openStarted.TrySetResult();
+                return attempt == 1 ? opening.Task.WaitAsync(cancellationToken) : Task.FromResult<IMessageSession>(replacement);
+            },
+        };
+        AutoscalerHealthState health = new();
+        using ScaleSetAutoscalerService service = new(options, new HostCapacityCoordinator(options.HostCapacity, options.ScaleSets),
+            CreateFactory(options, client, new FakeRunnerProvider(), timeProvider: clock),
+            NullLogger<ScaleSetAutoscalerService>.Instance, health);
+
+        await service.StartAsync(token);
+        await openStarted.Task.WaitAsync(token);
+        Assert.True(health.IsReady);
+        Assert.Equal(new ScaleSetListenerHealth(scaleSet.Key!, IsConnected: false, LastSuccessfulPollAt: null), Current());
+
+        opening.SetResult(initial);
+        var firstPoll = await polls.Reader.ReadAsync(token);
+        Assert.False(Current().IsConnected);
+        firstPoll.SetResult(null);
+        var secondPoll = await polls.Reader.ReadAsync(token);
+        var connected = Current();
+        Assert.True(connected.IsConnected);
+        Assert.NotNull(connected.LastSuccessfulPollAt);
+
+        secondPoll.SetException(new ScaleSetApiException("Synthetic queue outage.", statusCode: 503));
+        Action reconnect = await clock.WaitForDelayAsync(TimeSpan.FromSeconds(1), token);
+        Assert.Equal(connected with { IsConnected = false }, Current());
+        Assert.True(health.IsReady);
+        reconnect();
+        var replacementPoll = await polls.Reader.ReadAsync(token);
+        Assert.Equal(connected with { IsConnected = false }, Current());
+        replacementPoll.SetResult(null);
+        _ = await polls.Reader.ReadAsync(token);
+        Assert.True(Current().IsConnected);
+        Assert.Equal(1, initial.CloseCount);
+
+        await service.StopAsync(token);
+        Assert.False(Current().IsConnected);
+        Assert.False(health.IsReady);
+
+        ScaleSetListenerHealth Current() => Assert.Single(health.GetListenerHealth());
+
+        Task<RunnerScaleSetMessage?> PollAsync(CancellationToken cancellationToken)
+        {
+            TaskCompletionSource<RunnerScaleSetMessage?> poll = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(polls.Writer.TryWrite(poll));
+            return poll.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    [Fact]
     public async Task RunAsync_WaitsBeforeClosingAndRetriesTheSameSessionAfterTransientCloseFailure()
     {
         using TemporaryStateDirectory directory = new();

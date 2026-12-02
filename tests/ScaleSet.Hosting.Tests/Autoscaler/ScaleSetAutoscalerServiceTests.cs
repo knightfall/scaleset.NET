@@ -31,6 +31,12 @@ public sealed class ScaleSetAutoscalerServiceTests
             runtime.RunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)));
         Assert.True(healthState.IsReady);
         Assert.True(healthState.IsLive);
+        Assert.Equal(keys, healthState.GetListenerHealth().Select(static listener => listener.ScaleSetKey));
+        Assert.All(healthState.GetListenerHealth(), static listener =>
+        {
+            Assert.False(listener.IsConnected);
+            Assert.Null(listener.LastSuccessfulPollAt);
+        });
 
         string[] events = timeline.ToArray();
         int firstRun = Array.FindIndex(events, static item => item.StartsWith("run:", StringComparison.Ordinal));

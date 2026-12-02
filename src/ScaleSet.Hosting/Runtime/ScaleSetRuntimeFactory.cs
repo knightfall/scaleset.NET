@@ -182,7 +182,7 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
         long? ScaleSetId,
         bool CreationInProgress);
 
-    private sealed partial class ScaleSetRuntime : IScaleSetRuntime
+    private sealed partial class ScaleSetRuntime : IScaleSetRuntime, IScaleSetListenerHealthSource
     {
         private const string DefaultRunnerGroup = "Default";
         private readonly ControllerOptions _controllerOptions;
@@ -198,6 +198,7 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
         private readonly object _sync = new();
         private readonly CancellationTokenSource _stopSignal = new();
         private readonly CancellationTokenSource _stopReconciliation = new();
+        private ScaleSetListenerHealth _listenerHealth;
         private ScaleSetBootstrapLease? _bootstrapLease;
         private FileRunnerStateJournal? _journal;
         private RunnerLifecycleManager? _lifecycle;
@@ -234,6 +235,7 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
             _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<ScaleSetRuntime>();
             _timeProvider = timeProvider;
+            _listenerHealth = new ScaleSetListenerHealth(ScaleSetKey, IsConnected: false, LastSuccessfulPollAt: null);
             _metrics = new ScaleSetRuntimeTelemetry(telemetry, ScaleSetKey, providerFactory.Name.ToUpperInvariant() switch
             {
                 "DOCKER" => ScaleSetTelemetryProvider.Docker,
@@ -244,6 +246,8 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
         }
 
         public string ScaleSetKey => _scaleSetOptions.Key!;
+
+        public ScaleSetListenerHealth ListenerHealth => Volatile.Read(ref _listenerHealth);
 
         public async Task InitializeAsync(CancellationToken cancellationToken)
         {
@@ -399,14 +403,25 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
             }
             finally
             {
+                RecordListenerConnectivity(connected: false);
                 CompleteOperation(operation);
             }
+        }
+
+        private void RecordListenerConnectivity(bool connected)
+        {
+            ScaleSetListenerHealth current = ListenerHealth;
+            Volatile.Write(ref _listenerHealth, current with
+            {
+                IsConnected = connected,
+                LastSuccessfulPollAt = connected ? _timeProvider.GetUtcNow() : current.LastSuccessfulPollAt,
+            });
         }
 
         private async Task RunListenerAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ScaleSetSessionRecovery queue = new(_timeProvider, _metrics, _logger, ScaleSetKey);
+            ScaleSetSessionRecovery queue = new(_timeProvider, _metrics, _logger, ScaleSetKey, RecordListenerConnectivity);
             ScaleSetListener listener = new(
                 queue,
                 new ScaleSetListenerOptions

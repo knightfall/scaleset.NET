@@ -13,5 +13,10 @@ preserves unfinished runners for recovery.
 
 `validate-config` checks local settings. `telemetry-smoke` sends sample logs,
 metrics, and traces to the configured collector. `run` starts the controller
-and exposes `/health/live` and `/health/ready`. See the
+and exposes `/health/live`, `/health/ready`, and `/health/listeners`.
+Readiness reports inventory initialization. The listener endpoint returns
+`200` once all scale sets have completed a successful poll on their current
+listener and `503` during startup, listener recovery, or shutdown. Its JSON
+includes each local scale-set key, connectivity, and its last successful poll
+time. An empty poll confirms connectivity. See the
 [configuration guide](../../docs/product/OBSERVABILITY-CONFIGURATION.md).

@@ -182,6 +182,13 @@ public static partial class AutoscalerCommandRunner
             healthState.IsReady
                 ? Results.Ok(new { status = "ready" })
                 : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+        app.MapGet("/health/listeners", static (AutoscalerHealthState healthState) =>
+        {
+            IReadOnlyList<ScaleSetListenerHealth> scaleSets = healthState.GetListenerHealth();
+            bool connected = healthState.IsReady && scaleSets.Count > 0 && scaleSets.All(static listener => listener.IsConnected);
+            return Results.Json(new { status = connected ? "connected" : "unavailable", scaleSets },
+                statusCode: connected ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
+        });
         return app;
     }
 

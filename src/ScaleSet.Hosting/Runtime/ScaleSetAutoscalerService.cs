@@ -85,7 +85,9 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
                 }
             }
 
-            foreach (IScaleSetRuntime runtime in SnapshotRuntimes())
+            IScaleSetRuntime[] runtimes = SnapshotRuntimes();
+            _healthState.TrackListeners(runtimes);
+            foreach (IScaleSetRuntime runtime in runtimes)
             {
                 lock (_runtimeSync)
                 {
