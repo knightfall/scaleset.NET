@@ -10,11 +10,19 @@ These measurements compare [`7a062e8`](https://github.com/knightfall/scaleset.NE
 with [`22e6a2c`](https://github.com/knightfall/scaleset.NET/commit/22e6a2ce2621e3b3832cfbe5a22a74af6412cf38)
 on 12 December 2026. They cover local processing with simulated network calls.
 
+The measured revision predates the documentation and the review harness.
+The [evaluation guide](../benchmarks/README.md) explains how to check the
+recorded data, rebuild both commits and run the same workloads. From the
+repository root, `python3 benchmarks/run.py audit` recalculates the tables
+without building either revision.
+
 ## Why runner lookups got faster
 
 The handler used to load and decode every active SQLite row to identify the
-runner for each event. At 500 runners, 20 events meant 10,000 row decodes
-for identity checks alone. Cleanup read another 500 rows.
+runner for each event. With 500 runners and 20 events, that works out to
+10,000 row decodes for identity checks alone, plus 500 for cleanup. These
+counts follow from the code and fixture size. The harness times the whole
+callback, including the state transitions and provider inspections.
 
 The [activity handler](../src/ScaleSet.Hosting/Controller/ScaleSetMessageHandler.Capacity.cs)
 now uses the existing unique runner-name index to decode one row per
@@ -88,9 +96,19 @@ If a successful response **larger than 64 KiB** fails to decode,
 The bounded raw snapshot and domain error classification remain available.
 Raw snapshots can contain secrets.
 
-For a 1,000-job GET, allocations fell **47.5%**, from 2.05 MB to 1.08 MB.
-Timing depended on the method. Separate processes measured 3.44 ms before
-and 3.63 ms after, with overlapping ranges. In a second test, each of four
+### Where elapsed time increased
+
+Three of the 59 separate-process timings had higher medians on the
+optimised build. The ranges of process medians overlapped in all three.
+
+| Workload | Before | After | Increase |
+| --- | ---: | ---: | ---: |
+| Parse one available job (242 bytes) | 4.717 µs | 5.389 µs | 14.25% |
+| Parse 20 job starts (3,551 bytes) | 53.395 µs | 54.670 µs | 2.39% |
+| GET 1,000 jobs (173,963 bytes) | 3.440 ms | 3.632 ms | 5.57% |
+
+For the 1,000-job GET, allocations fell **47.5%**, from 2.05 MB to 1.08 MB.
+Timing depended on the method. In a second test, each of four
 processes ran both builds with identical responses and alternating order.
 The optimized GET was faster in [44 of 48 paired batches](benchmarks/queue-get-1000.csv).
 The median of `100 × (1 − optimized_us / main_us)` across the pairs was
@@ -98,18 +116,24 @@ The median of `100 × (1 − optimized_us / main_us)` across the pairs was
 
 ## Measurement method
 
-The [119 measurements and their ranges](benchmarks/shared-runtime.csv) come
+The [119 summary rows](benchmarks/shared-runtime.csv) come
 from Linux x64 Release builds using SDK 10.0.404, .NET 10.0.15,
 Microsoft.Data.Sqlite 10.0.12 and SQLite 3.53.3. Tiered compilation was
 disabled. Each build ran in four fresh processes per workload, alternating
 which build ran first. Each process measured seven batches after warmup.
-The reported value is the median of the four process medians.
+The reported value is the median of the four process medians. The
+[saved inputs](../benchmarks/data/process-medians.csv) contain those
+process medians. Individual batch timings for these runs were not retained.
+The [separate paired experiments](../benchmarks/data/pairs.csv) retain all
+336 measured pairs. The [paired summary](benchmarks/paired-summary.csv)
+shows all seven workloads, including cases where the two builds were close.
 
 The [journal tests](../tests/ScaleSet.Hosting.Tests/State/FileRunnerStateJournalTests.cs)
 cover snapshot refresh and the [parser tests](../tests/ScaleSet.Client.Tests/RunnerScaleSetMessageParserTests.cs)
-cover queue decoding. Separate checks compared 1,800 capacity plans and
-2,080 parser outcomes across builds, including 172 expected exceptions.
-Cached state matched 80 full database reads across 455 committed revisions.
+cover queue decoding. The [cross-build checks](../benchmarks/data/verification.txt)
+compared hashes covering 1,800 capacity plans and compared 2,080 parser
+outcomes, including 172 matching exceptions. For each build, 80 active
+journal reads agreed with full database reads across 455 committed revisions.
 
 ### Mixed delivery setup
 
