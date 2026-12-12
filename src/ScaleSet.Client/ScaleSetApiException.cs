@@ -101,7 +101,11 @@ public class ScaleSetApiException : Exception
     /// <summary>GitHub request correlation identifier, when supplied.</summary>
     public string? GitHubRequestId { get; }
 
-    /// <summary>Bounded, redacted preview of the response body.</summary>
+    /// <summary>Bounded, redacted preview of the response body, when available.</summary>
+    /// <remarks>
+    /// When decoding a successful response fails, the client omits the preview for bodies over 64 KiB.
+    /// Treat any raw bytes retained in <see cref="Response"/> as sensitive.
+    /// </remarks>
     public string? BodyPreview { get; }
 
     /// <summary>Inspectable snapshot of the final HTTP response, or <see langword="null"/> if no response was received.</summary>

@@ -59,16 +59,29 @@ public sealed class ResponseSnapshotTests
         await client.DeleteScaleSetAsync(1, TestContext.Current.CancellationToken);
     }
 
-    [Fact]
-    public async Task LargeDecodeFailureOmitsPreviewButPreservesDomainAndOwnedSnapshot()
+    [Theory]
+    [InlineData(65_536, true)]
+    [InlineData(65_537, false)]
+    public async Task DecodeFailureBoundsPreviewWorkAndPreservesDomainAndOwnedSnapshot(int length, bool expectPreview)
     {
-        string body = "{\"typeName\":\"AgentNotFoundException\",\"id\":\"invalid\",\"token\":\"" + new string('a', 70_000) + "\"}";
+        const string prefix = "{\"typeName\":\"AgentNotFoundException\",\"id\":\"invalid\",\"token\":\"sensitive-";
+        const string suffix = "\"}";
+        string body = prefix + new string('a', length - prefix.Length - suffix.Length) + suffix;
         using HttpClient http = new(CreateConnectedHandler((_, _) =>
             Task.FromResult(TestResponses.Json(HttpStatusCode.OK, body))));
         using ScaleSetClient client = CreateClient(http);
         var error = await Assert.ThrowsAsync<ScaleSetApiException>(
             () => client.GetScaleSetAsync(1, TestContext.Current.CancellationToken));
-        Assert.Null(error.BodyPreview);
+        if (expectPreview)
+        {
+            Assert.Contains("AgentNotFoundException", error.BodyPreview, StringComparison.Ordinal);
+            Assert.DoesNotContain("sensitive-", error.BodyPreview, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Null(error.BodyPreview);
+        }
+
         Assert.Equal(ScaleSetDomainError.AgentNotFound, error.DomainError);
         Assert.NotNull(error.Response);
         Assert.False(error.Response.IsBodyTruncated);
