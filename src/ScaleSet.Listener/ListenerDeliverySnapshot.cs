@@ -42,7 +42,13 @@ internal static class ListenerDeliverySnapshot
 
     private static ReadOnlyCollection<T> Copy<T>(IReadOnlyList<T> jobs, ref int remainingText) where T : JobMessage
     {
-        var snapshot = new T[jobs.Count];
+        int count = jobs.Count;
+        if (count == 0)
+        {
+            return ReadOnlyCollection<T>.Empty;
+        }
+
+        var snapshot = new T[count];
         for (int index = 0; index < snapshot.Length; index++)
         {
             T job = jobs[index] ?? throw new InvalidDataException("The listener delivery contains a null job.");
@@ -63,6 +69,14 @@ internal static class ListenerDeliverySnapshot
                 CountText(completed.RunnerName, ref remainingText);
             }
 
+            // The sealed wire records contain only immutable values apart from
+            // the label collection. Acquisition URLs must never reach a checkpoint.
+            if (job.RequestLabels is null && (job is not JobAvailableMessage offer || offer.AcquireJobUrl is { Length: 0 }))
+            {
+                snapshot[index] = job;
+                continue;
+            }
+
             var labels = CopyLabels(job.RequestLabels, ref remainingText);
             snapshot[index] = job is JobAvailableMessage available
                 ? (T)(JobMessage)(available with { AcquireJobUrl = string.Empty, RequestLabels = labels })
@@ -79,12 +93,18 @@ internal static class ListenerDeliverySnapshot
             return null;
         }
 
-        if (labels.Count > MaximumLabels)
+        int count = labels.Count;
+        if (count == 0)
+        {
+            return ReadOnlyCollection<string>.Empty;
+        }
+
+        if (count > MaximumLabels)
         {
             throw new InvalidDataException("The listener delivery contains too many job labels.");
         }
 
-        var snapshot = new string[labels.Count];
+        var snapshot = new string[count];
         for (int index = 0; index < snapshot.Length; index++)
         {
             string label = labels[index] ?? throw new InvalidDataException("The listener delivery contains a null job label.");
