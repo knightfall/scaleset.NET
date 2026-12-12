@@ -43,6 +43,41 @@ public sealed class HostCapacityCoordinatorTests
     }
 
     [Fact]
+    public async Task PlanningReusesOccupancyWithoutPublishingHypotheticalAllocationsOrStaleGateCounts()
+    {
+        var coordinator = Coordinator(new HostCapacityLimits(5, 5m, 2560, 2), Set("build", maximum: 5));
+        var reserved = coordinator.TryReserve(coordinator.CreatePlan(), Request("build", 0));
+        var before = coordinator.CaptureSnapshot();
+        var plan = coordinator.CreatePlan(new Dictionary<string, int> { ["build"] = 5 });
+        Assert.Equal(4, plan.GetScaleSet("build").ReservableAdditionalRunners);
+        Assert.Same(before.Usage, plan.Snapshot.Usage);
+        Assert.Same(before.ScaleSets, plan.Snapshot.ScaleSets);
+        Assert.Equal(1, plan.Snapshot.Usage.StateCounts[CapacityOccupancyState.Reserved]);
+        Assert.Equal(1m, plan.Snapshot.Usage.CpuCoresUsed);
+        Assert.Equal(512, plan.Snapshot.Usage.MemoryMiBUsed);
+
+        await using (await coordinator.CreationConcurrencyGate.AcquireAsync(TestContext.Current.CancellationToken))
+        {
+            var during = coordinator.CreatePlan().Snapshot;
+            Assert.Same(before.Usage, during.Usage);
+            Assert.Equal(1, during.ActiveCreationLeases);
+            Assert.Equal(0, before.ActiveCreationLeases);
+        }
+
+        Assert.Equal(0, coordinator.CaptureSnapshot().ActiveCreationLeases);
+        var updated = coordinator.TryUpdateState(reserved.Handle!, reserved.Revision, CapacityOccupancyState.Busy);
+        var busy = coordinator.CaptureSnapshot();
+        Assert.Equal(0, busy.Usage.StateCounts[CapacityOccupancyState.Reserved]);
+        Assert.Equal(1, busy.ScaleSets["build"].Usage.StateCounts[CapacityOccupancyState.Busy]);
+        Assert.Equal(0, before.ScaleSets["build"].Usage.StateCounts[CapacityOccupancyState.Busy]);
+        Assert.Equal(CapacityReservationStatus.StalePlan, coordinator.TryReserve(plan, Request("build", 1)).Status);
+        Assert.Equal(CapacityReleaseStatus.Released, coordinator.TryRelease(reserved.Handle!, updated.CurrentRevision));
+        Assert.Empty(coordinator.CaptureSnapshot().ScaleSets);
+        Assert.Equal(1, busy.Usage.RunnerCount);
+        Assert.Equal(5, coordinator.CreatePlan().GetScaleSet("build").ReservableAdditionalRunners);
+    }
+
+    [Fact]
     public async Task ConcurrentPlans_CannotOversubscribeSharedCapacity()
     {
         HostCapacityCoordinator coordinator = Coordinator(

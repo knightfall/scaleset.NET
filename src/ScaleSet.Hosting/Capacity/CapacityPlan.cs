@@ -26,14 +26,13 @@ public sealed class CapacityPlan
         long stateVersion,
         int roundRobinStartIndex,
         HostCapacitySnapshot snapshot,
-        IDictionary<string, ScaleSetCapacityPlan> scaleSets)
+        Dictionary<string, ScaleSetCapacityPlan> ownedScaleSets)
     {
         CoordinatorId = coordinatorId;
         StateVersion = stateVersion;
         RoundRobinStartIndex = roundRobinStartIndex;
         Snapshot = snapshot;
-        ScaleSets = new ReadOnlyDictionary<string, ScaleSetCapacityPlan>(
-            new Dictionary<string, ScaleSetCapacityPlan>(scaleSets, StringComparer.OrdinalIgnoreCase));
+        ScaleSets = new ReadOnlyDictionary<string, ScaleSetCapacityPlan>(ownedScaleSets);
     }
 
     /// <summary>Gets the capacity-ledger version used by the calculation.</summary>
