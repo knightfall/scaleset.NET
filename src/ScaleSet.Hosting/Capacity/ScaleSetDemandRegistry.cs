@@ -143,15 +143,38 @@ public sealed class ScaleSetDemandRegistry
         }
     }
 
-    internal Guid[] GetTrackedOperationIds(string scaleSetKey)
+    internal Guid[] GetTrackedOperationIdsExcept(string scaleSetKey, IReadOnlySet<Guid> active)
     {
         lock (_sync)
         {
-            return _capacityLeases.Values
-                .Where(lease => string.Equals(lease.Handle.Identity.Scope.ScaleSetKey, scaleSetKey, StringComparison.OrdinalIgnoreCase))
-                .Select(static lease => lease.Handle.Identity.OperationId)
-                .Where(operationId => !_admissionPermits.Contains(operationId))
-                .ToArray();
+            List<Guid>? missing = null;
+            foreach (var (id, lease) in _capacityLeases)
+            {
+                if (string.Equals(lease.Handle.Identity.Scope.ScaleSetKey, scaleSetKey, StringComparison.OrdinalIgnoreCase)
+                    && !_admissionPermits.Contains(id) && !active.Contains(id))
+                {
+                    (missing ??= []).Add(id);
+                }
+            }
+
+            return missing?.ToArray() ?? [];
+        }
+    }
+
+    internal int CountAdmissionPermits(string scaleSetKey)
+    {
+        lock (_sync)
+        {
+            int count = 0;
+            foreach (Guid id in _admissionPermits)
+            {
+                if (string.Equals(_capacityLeases[id].Handle.Identity.Scope.ScaleSetKey, scaleSetKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
     }
 
@@ -161,6 +184,11 @@ public sealed class ScaleSetDemandRegistry
         ArgumentException.ThrowIfNullOrWhiteSpace(scaleSetKey);
         lock (_sync)
         {
+            if (_admissionPermits.Count == 0)
+            {
+                return Array.Empty<CapacityReservationLease>();
+            }
+
             return _admissionPermits
                 .Select(operationId => _capacityLeases[operationId])
                 .Where(lease => string.Equals(

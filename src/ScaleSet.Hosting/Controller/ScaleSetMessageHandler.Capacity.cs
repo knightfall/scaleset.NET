@@ -155,7 +155,7 @@ public sealed partial class ScaleSetMessageHandler
                 return ([], 0);
             }
 
-            long existingPermits = capacity.DemandRegistry.GetAdmissionPermits(_scope.ScaleSetKey).Count;
+            long existingPermits = capacity.DemandRegistry.CountAdmissionPermits(_scope.ScaleSetKey);
             long actualRunners = Math.Max(0, scaleSetPlan.CurrentRunners - existingPermits);
             long desiredToProvision = Math.Max(0L, (long)scaleSetPlan.DesiredTotalRunners - actualRunners);
             long knownCapacity = GetKnownCapacityCount(plan, _scope.ScaleSetKey);

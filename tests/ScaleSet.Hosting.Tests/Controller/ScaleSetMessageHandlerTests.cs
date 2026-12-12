@@ -874,6 +874,33 @@ public sealed class ScaleSetMessageHandlerTests
     }
 
     [Fact]
+    public async Task EmptyPollRechecksLeasesForTerminalOperationsAfterCachingTheActiveRows()
+    {
+        using TemporaryStateDirectory directory = new();
+        var scope = CreateScope();
+        var capacity = CreateCapacityContext(scope);
+        var token = TestContext.Current.CancellationToken;
+        await using var fixture = await Fixture.CreateAsync(directory.Path, scope, capacity);
+        RunnerIdentity gone = new(scope, Guid.NewGuid(), "gone", 101, capacity.Resources);
+        RunnerIdentity active = new(scope, Guid.NewGuid(), "active", 102, capacity.Resources);
+        await fixture.Journal.WriteAsync(new(gone, RunnerLifecycleStage.Gone, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(active, RunnerLifecycleStage.Busy, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Handler.HandleAsync(null, token);
+
+        foreach (RunnerIdentity identity in new[] { gone, active })
+        {
+            var adopted = capacity.Coordinator.AdoptInventory(new(identity, capacity.Resources, CapacityOccupancyState.Busy));
+            capacity.DemandRegistry.StoreCapacityLease(new(adopted.Handle!, adopted.Revision));
+        }
+
+        await fixture.Handler.HandleAsync(null, token);
+        Assert.Null(capacity.DemandRegistry.GetCapacityLease(gone.OperationId));
+        Assert.NotNull(capacity.DemandRegistry.GetCapacityLease(active.OperationId));
+        Assert.Equal(1, capacity.Coordinator.CaptureSnapshot().Usage.RunnerCount);
+        Assert.Equal(0, fixture.Provider.CreateCount);
+    }
+
+    [Fact]
     public async Task HandleAsync_NullStatisticsRetainsLatestAssignedCount()
     {
         using TemporaryStateDirectory directory = new();

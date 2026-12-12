@@ -33,7 +33,7 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
     private readonly object _lifecycleLock = new();
     private readonly TaskCompletionSource _operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     /// <summary>Guarded by the journal gate. Terminal history is never cached.</summary>
-    private ImmutableArray<RunnerOperationState> _activeSnapshot;
+    private ActiveRunnerSnapshot? _activeSnapshot;
     private long _snapshotDataVersion;
     private Task? _disposeTask;
     /// <summary>Includes operations admitted but still waiting for the journal gate.</summary>
@@ -141,6 +141,9 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
         ReadAsync(() => ReadOperations(activeOnly: false, cancellationToken), cancellationToken);
 
     public Task<ImmutableArray<RunnerOperationState>> ReadActiveAsync(CancellationToken cancellationToken = default) =>
+        ReadAsync(() => ReadActiveSnapshot(cancellationToken).Operations, cancellationToken);
+
+    Task<ActiveRunnerSnapshot> IActiveRunnerLookup.ReadActiveSnapshotAsync(CancellationToken cancellationToken) =>
         ReadAsync(() => ReadActiveSnapshot(cancellationToken), cancellationToken);
 
     private async Task<T> ReadAsync<T>(Func<T> read, CancellationToken cancellationToken)
@@ -158,7 +161,7 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
         }
     }
 
-    private ImmutableArray<RunnerOperationState> ReadActiveSnapshot(CancellationToken cancellationToken)
+    private ActiveRunnerSnapshot ReadActiveSnapshot(CancellationToken cancellationToken)
     {
         // SQLite changes data_version only for commits from other connections.
         // Read it before the rows so a racing commit can only cause an extra refresh.
@@ -166,9 +169,9 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
         check.CommandText = "PRAGMA data_version";
         long version = (long)check.ExecuteScalar()!;
         cancellationToken.ThrowIfCancellationRequested();
-        if (_activeSnapshot.IsDefault || version != _snapshotDataVersion)
+        if (_activeSnapshot is null || version != _snapshotDataVersion)
         {
-            _activeSnapshot = ReadOperations(activeOnly: true, cancellationToken);
+            _activeSnapshot = new ActiveRunnerSnapshot(ReadOperations(activeOnly: true, cancellationToken));
             _snapshotDataVersion = version;
         }
 
