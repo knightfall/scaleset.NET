@@ -300,6 +300,51 @@ public sealed class ScaleSetClientTransportTests
     }
 
     [Fact]
+    public async Task QueueFailureRedactsCredentialsFromDispatchEvenWhenAdminSnapshotWasInvalidated()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var respond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? originalAdmin = null;
+        using var http = new HttpClient(CreateConnectedHandler(async (request, cancellationToken) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/warm", StringComparison.Ordinal))
+            {
+                originalAdmin = request.Headers.Authorization!.Parameter;
+                return TestResponses.Json(HttpStatusCode.OK, "ready");
+            }
+
+            if (request.RequestUri.AbsolutePath.EndsWith("/invalidate", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            polling.SetResult();
+            await respond.Task.WaitAsync(cancellationToken);
+            var response = TestResponses.Json(HttpStatusCode.BadRequest,
+                JsonSerializer.Serialize(new { message = $"failure {Pat} queue-sentinel query-sentinel" }));
+            response.Headers.TryAddWithoutValidation("ActivityId", originalAdmin);
+            return response;
+        }));
+        using var client = CreateClient(http);
+        await client.SendActionsAsync(HttpMethod.Get, "/_apis/runtime/warm", null, null, 200, token);
+        Assert.NotNull(originalAdmin);
+        var poll = client.SendQueueAsync(HttpMethod.Get,
+            new Uri("https://queue-fixture.actions.githubusercontent.com/opaque?%73ig=query-sentinel"),
+            "queue-sentinel", null, null, true, token);
+        await polling.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+        await Assert.ThrowsAsync<ScaleSetApiException>(() =>
+            client.SendActionsAsync(HttpMethod.Get, "/_apis/runtime/invalidate", null, null, 200, token));
+        respond.SetResult();
+
+        var error = await Assert.ThrowsAsync<ScaleSetApiException>(() => poll);
+        Assert.Equal("[REDACTED]", error.ActivityId);
+        Assert.Equal("https://queue-fixture.actions.githubusercontent.com/", error.SafeUri);
+        Assert.Contains("failure", error.BodyPreview, StringComparison.Ordinal);
+        Assert.DoesNotContain("sentinel", error.BodyPreview, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task QueueUnauthorizedIsClassifiedWithoutTransportRetry()
     {
         const string pathSecret = "opaque-queue-route-secret";

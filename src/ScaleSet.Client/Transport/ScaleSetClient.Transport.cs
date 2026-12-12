@@ -248,11 +248,14 @@ public sealed partial class ScaleSetClient
         ScaleSetRetryOptions retryOptions = ResolveRetryOptions(
             protectMutation: !readOnly && !retryDiscoveryAuthentication, out hasExplicitRetryPolicy);
         bool allowDefaultRetry = dependency != "queue" && (readOnly || retryOptions.RetryAllReplayableRequests);
-        string[] knownSecrets = CollectKnownSecrets(authorization, uri);
-        string safeUri = ScaleSetClientDiagnostics.CreateSafeUri(
-            uri,
-            knownSecrets,
-            redactPath: dependency == "queue").AbsoluteUri;
+        // Capture the credentials used for this attempt now, even if another request
+        // rotates them before we need a sanitized URI or an error preview.
+        string? adminToken = Volatile.Read(ref _adminSnapshot)?.AdminToken;
+        string[]? knownSecrets = null;
+        string? safeUri = null;
+        string[] GetKnownSecrets() => knownSecrets ??= CollectKnownSecrets(authorization, uri, adminToken);
+        string GetSafeUri() => safeUri ??= ScaleSetClientDiagnostics.CreateSafeUri(
+            uri, GetKnownSecrets(), redactPath: dependency == "queue").AbsoluteUri;
 
         TimeSpan? maxElapsed = retryOptions.MaxElapsed is { } configuredMaxElapsed && configuredMaxElapsed > TimeSpan.Zero
             ? configuredMaxElapsed
@@ -297,7 +300,7 @@ public sealed partial class ScaleSetClient
 
             if (maxElapsedToken.IsCancellationRequested)
             {
-                throw CreateMaxElapsedException(method, safeUri, maxElapsed!.Value);
+                throw CreateMaxElapsedException(method, GetSafeUri(), maxElapsed!.Value);
             }
 
             using CancellationTokenSource timeoutSource = new(timeout, _timeProvider);
@@ -340,7 +343,7 @@ public sealed partial class ScaleSetClient
                     method.Method,
                     statusCode: null,
                     _timeProvider.GetElapsedTime(startTimestamp).TotalSeconds);
-                throw CreateMaxElapsedException(method, safeUri, maxElapsed!.Value);
+                throw CreateMaxElapsedException(method, GetSafeUri(), maxElapsed!.Value);
             }
             catch (OperationCanceledException)
             {
@@ -354,7 +357,7 @@ public sealed partial class ScaleSetClient
                     "ScaleSet HTTP request timed out.",
                     statusCode: null,
                     method: method.Method,
-                    safeUri: safeUri)
+                    safeUri: GetSafeUri())
                 {
                     IsTransientTransportFailure = true,
                 };
@@ -363,7 +366,7 @@ public sealed partial class ScaleSetClient
                     retryOptions,
                     response: null,
                     method,
-                    safeUri,
+                    GetSafeUri(),
                     retryAttempt,
                     readOnly: allowDefaultRetry,
                     isCertificateError: false,
@@ -372,7 +375,7 @@ public sealed partial class ScaleSetClient
                     timeoutException,
                     retryAfterHeaderDelay: null,
                     maxElapsed,
-                    knownSecrets,
+                    GetKnownSecrets(),
                     maxElapsedToken,
                     deadlineToken,
                     cancellationToken).ConfigureAwait(false);
@@ -384,7 +387,7 @@ public sealed partial class ScaleSetClient
                     await WaitForRetryDelayAsync(
                         retryDelay,
                         method,
-                        safeUri,
+                        GetSafeUri(),
                         maxElapsed,
                         maxElapsedToken,
                         deadlineToken,
@@ -408,7 +411,7 @@ public sealed partial class ScaleSetClient
                     "ScaleSet HTTP transport failed.",
                     statusCode: null,
                     method: method.Method,
-                    safeUri: safeUri)
+                    safeUri: GetSafeUri())
                 {
                     IsTransientTransportFailure = !isCertificateError
                         && httpException.HttpRequestError is HttpRequestError.Unknown or HttpRequestError.NameResolutionError
@@ -419,7 +422,7 @@ public sealed partial class ScaleSetClient
                     retryOptions,
                     response: null,
                     method,
-                    safeUri,
+                    GetSafeUri(),
                     retryAttempt,
                     readOnly: allowDefaultRetry,
                     isCertificateError,
@@ -428,7 +431,7 @@ public sealed partial class ScaleSetClient
                     retryOptions.ShouldRetry is not null ? httpException : transportException,
                     retryAfterHeaderDelay: null,
                     maxElapsed,
-                    knownSecrets,
+                    GetKnownSecrets(),
                     maxElapsedToken,
                     deadlineToken,
                     cancellationToken).ConfigureAwait(false);
@@ -440,7 +443,7 @@ public sealed partial class ScaleSetClient
                     await WaitForRetryDelayAsync(
                         retryDelay,
                         method,
-                        safeUri,
+                        GetSafeUri(),
                         maxElapsed,
                         maxElapsedToken,
                         deadlineToken,
@@ -503,7 +506,7 @@ public sealed partial class ScaleSetClient
                             bodyRead.RawBytes,
                             bodyRead.IsIncomplete,
                             bodyRead.Truncated);
-                        throw CreateMaxElapsedException(response, method, safeUri, maxElapsed!.Value, knownSecrets, snapshot);
+                        throw CreateMaxElapsedException(response, method, GetSafeUri(), maxElapsed!.Value, GetKnownSecrets(), snapshot);
                     }
 
                     if (bodyRead.Failure != ScaleSetClientDiagnostics.ResponseBodyReadFailure.None)
@@ -524,11 +527,11 @@ public sealed partial class ScaleSetClient
                         ScaleSetApiException readFailure = CreateResponseException(
                             response,
                             method,
-                            safeUri,
+                            GetSafeUri(),
                             [],
                             truncated: false,
                             queueTokenOnUnauthorized: false,
-                            knownSecrets: knownSecrets,
+                            knownSecrets: GetKnownSecrets(),
                             snapshot: snapshot,
                             message: isTimeout
                                 ? "ScaleSet response body read timed out."
@@ -541,7 +544,7 @@ public sealed partial class ScaleSetClient
                                 retryOptions,
                                 response,
                                 method,
-                                safeUri,
+                                GetSafeUri(),
                                 retryAttempt,
                                 readOnly: allowDefaultRetry,
                                 isCertificateError: false,
@@ -550,7 +553,7 @@ public sealed partial class ScaleSetClient
                                 readFailure,
                                 retryAfterHeaderDelay: null,
                                 maxElapsed,
-                                knownSecrets,
+                                GetKnownSecrets(),
                                 maxElapsedToken,
                                 deadlineToken,
                                 cancellationToken).ConfigureAwait(false);
@@ -577,8 +580,8 @@ public sealed partial class ScaleSetClient
                             ScaleSetClientDiagnostics.RecordAttempt(
                                 dependency, method.Method, statusCode, _timeProvider.GetElapsedTime(startTimestamp).TotalSeconds);
                             throw CreateResponseException(
-                                response, method, safeUri, [], truncated: true, queueTokenOnUnauthorized: false,
-                                knownSecrets, ScaleSetResponseSnapshot.FromHttpResponse(response, ReadOnlyMemory<byte>.Empty, false, true),
+                                response, method, GetSafeUri(), [], truncated: true, queueTokenOnUnauthorized: false,
+                                GetKnownSecrets(), ScaleSetResponseSnapshot.FromHttpResponse(response, ReadOnlyMemory<byte>.Empty, false, true),
                                 message: "ScaleSet response body exceeds the 32 MiB size limit.");
                         }
 
@@ -604,11 +607,11 @@ public sealed partial class ScaleSetClient
                             ScaleSetApiException decodeFailure = CreateResponseException(
                                 response,
                                 method,
-                                safeUri,
+                                GetSafeUri(),
                                 bodyRead.RawBytes,
                                 truncated: false,
                                 queueTokenOnUnauthorized: false,
-                                knownSecrets: knownSecrets,
+                                knownSecrets: GetKnownSecrets(),
                                 snapshot: snapshot,
                                 message: "ScaleSet response body could not be decoded.");
                             LogFailure(decodeFailure, uri);
@@ -635,7 +638,7 @@ public sealed partial class ScaleSetClient
                             method.Method,
                             statusCode,
                             _timeProvider.GetElapsedTime(startTimestamp).TotalSeconds);
-                        throw CreateMaxElapsedException(response, method, safeUri, maxElapsed!.Value, knownSecrets, snapshot);
+                        throw CreateMaxElapsedException(response, method, GetSafeUri(), maxElapsed!.Value, GetKnownSecrets(), snapshot);
                     }
 
                     ScaleSetClientDiagnostics.RecordAttempt(
@@ -668,11 +671,11 @@ public sealed partial class ScaleSetClient
                         ScaleSetRateLimitException rateLimitException = CreateRateLimitException(
                             response,
                             method,
-                            safeUri,
+                            GetSafeUri(),
                             bodyRead,
                             rateLimit,
                             rateLimitRetries,
-                            knownSecrets,
+                            GetKnownSecrets(),
                             snapshot);
 
                         if (canRetryDiscoveryAuth &&
@@ -700,7 +703,7 @@ public sealed partial class ScaleSetClient
                                 retryOptions,
                                 response,
                                 method,
-                                safeUri,
+                                GetSafeUri(),
                                 retryAttempt,
                                 readOnly: allowDefaultRetry,
                                 response.StatusCode,
@@ -708,7 +711,7 @@ public sealed partial class ScaleSetClient
                                 rateLimitException,
                                 snapshot,
                                 maxElapsed,
-                                knownSecrets,
+                                GetKnownSecrets(),
                                 maxElapsedToken,
                                 deadlineToken,
                                 cancellationToken).ConfigureAwait(false);
@@ -749,10 +752,10 @@ public sealed partial class ScaleSetClient
                             ScaleSetApiException failure = CreateResponseExceptionForReadResult(
                                 response,
                                 method,
-                                safeUri,
+                                GetSafeUri(),
                                 bodyRead,
                                 queueTokenOnUnauthorized,
-                                knownSecrets,
+                                GetKnownSecrets(),
                                 snapshot);
                             activity?.SetStatus(ActivityStatusCode.Error, $"HTTP {statusCode}");
                             activity?.SetTag("error.type", $"http_{statusCode}");
@@ -765,10 +768,10 @@ public sealed partial class ScaleSetClient
                         ScaleSetApiException failure = CreateResponseExceptionForReadResult(
                             response,
                             method,
-                            safeUri,
+                            GetSafeUri(),
                             bodyRead,
                             queueTokenOnUnauthorized,
-                            knownSecrets,
+                            GetKnownSecrets(),
                             snapshot);
                         TimeSpan? retryAfterHeaderDelay = response.StatusCode == HttpStatusCode.ServiceUnavailable
                             ? ScaleSetClientDiagnostics.ParseRetryAfter(response, now)
@@ -779,7 +782,7 @@ public sealed partial class ScaleSetClient
                                 retryOptions,
                                 response,
                                 method,
-                                safeUri,
+                                GetSafeUri(),
                                 retryAttempt,
                                 readOnly: allowDefaultRetry,
                                 isCertificateError: false,
@@ -788,7 +791,7 @@ public sealed partial class ScaleSetClient
                                 failure,
                                 retryAfterHeaderDelay,
                                 maxElapsed,
-                                knownSecrets,
+                                GetKnownSecrets(),
                                 maxElapsedToken,
                                 deadlineToken,
                                 cancellationToken,
@@ -834,7 +837,7 @@ public sealed partial class ScaleSetClient
             await WaitForRetryDelayAsync(
                 nextDelay!.Value,
                 method,
-                safeUri,
+                GetSafeUri(),
                 maxElapsed,
                 maxElapsedToken,
                 deadlineToken,
@@ -855,10 +858,11 @@ public sealed partial class ScaleSetClient
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     deadlineScope?.ThrowIfExpired(cancellationToken);
-                    throw CreateMaxElapsedException(method, safeUri, maxElapsed!.Value);
+                    throw CreateMaxElapsedException(method, GetSafeUri(), maxElapsed!.Value);
                 }
                 authorization = $"Bearer {installationToken.Value}";
-                knownSecrets = CollectKnownSecrets(authorization, uri);
+                adminToken = Volatile.Read(ref _adminSnapshot)?.AdminToken;
+                knownSecrets = null;
             }
 
             async ValueTask<ScaleSetClientDiagnostics.ResponseBodyReadResult> ReadBodyAsync(HttpResponseMessage received, int maxBytes)
@@ -894,15 +898,7 @@ public sealed partial class ScaleSetClient
 
     private ScaleSetRetryOptions ResolveRetryOptions(bool protectMutation, out bool hasExplicitPolicy)
     {
-        ScaleSetRetryOptions retryOptions = _options.Retry ?? new ScaleSetRetryOptions
-        {
-            MaxRetries = _options.MaxReadOnlyRetries,
-            WaitMin = _options.RetryBaseDelay,
-            WaitMax = _options.RetryMaxDelay,
-            RetryAllReplayableRequests = false,
-            MaxRetryAfterDelay = ScaleSetClientOptions.MaximumRetryDelay,
-        };
-
+        ScaleSetRetryOptions retryOptions = _baseRetryOptions;
         ImmutableArray<Func<ScaleSetRetryOptions, ScaleSetRetryOptions>> adjusters =
             ScaleSetRequestRetry.GetCurrentAdjusters();
         hasExplicitPolicy = _options.Retry is not null;
@@ -921,7 +917,7 @@ public sealed partial class ScaleSetClient
                 ?? throw new InvalidOperationException("Request retry adjuster cannot return null.");
         }
 
-        if (suppressMutationReplay)
+        if (suppressMutationReplay && retryOptions.MaxRetries != 0)
         {
             retryOptions = retryOptions with { MaxRetries = 0 };
         }
@@ -1597,7 +1593,7 @@ public sealed partial class ScaleSetClient
         string.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(name, "User-Agent", StringComparison.OrdinalIgnoreCase);
 
-    private string[] CollectKnownSecrets(string authorization, Uri uri)
+    private string[] CollectKnownSecrets(string authorization, Uri uri, string? adminToken)
     {
         var secrets = new List<string>();
         if (_credentials is PersonalAccessTokenCredentials pat)
@@ -1605,10 +1601,9 @@ public sealed partial class ScaleSetClient
             secrets.Add(pat.Token);
         }
 
-        var adminSnapshot = Volatile.Read(ref _adminSnapshot);
-        if (adminSnapshot is not null)
+        if (adminToken is not null)
         {
-            secrets.Add(adminSnapshot.AdminToken);
+            secrets.Add(adminToken);
         }
 
         var separatorIndex = authorization.IndexOf(' ');
