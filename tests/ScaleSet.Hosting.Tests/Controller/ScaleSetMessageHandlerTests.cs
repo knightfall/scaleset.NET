@@ -1086,22 +1086,22 @@ public sealed class ScaleSetMessageHandlerTests
         ScalingPolicy policy,
         int minimumRunners,
         int maximumRunners) => new()
-    {
-        Key = scope.ScaleSetKey,
-        Scaling = new ScalingOptions
         {
-            Policy = policy,
-            MinRunners = minimumRunners,
-            MaxRunners = maximumRunners,
-        },
-        RunnerProfile = new RunnerProfileOptions
-        {
-            Image = "example/runner:1",
-            Architecture = RunnerArchitecture.X64,
-            Cpu = 1,
-            Memory = 512,
-        },
-    };
+            Key = scope.ScaleSetKey,
+            Scaling = new ScalingOptions
+            {
+                Policy = policy,
+                MinRunners = minimumRunners,
+                MaxRunners = maximumRunners,
+            },
+            RunnerProfile = new RunnerProfileOptions
+            {
+                Image = "example/runner:1",
+                Architecture = RunnerArchitecture.X64,
+                Cpu = 1,
+                Memory = 512,
+            },
+        };
 
     private sealed class Fixture : IAsyncDisposable
     {
