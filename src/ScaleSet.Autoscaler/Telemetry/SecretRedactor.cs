@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
@@ -26,24 +25,33 @@ public sealed class SecretRedactor
         """(?i:-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 -]*PRIVATE KEY-----|\z))|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\b(?i:gh[porsu]_|github_pat_)[A-Za-z0-9_]+""",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    private readonly ConcurrentDictionary<string, byte> _knownSecrets = new(StringComparer.Ordinal);
+    private readonly object _secretLock = new();
+    private string[] _knownSecrets;
 
     public SecretRedactor(IEnumerable<string>? knownSecrets = null)
     {
-        if (knownSecrets is not null)
-        {
-            foreach (var secret in knownSecrets)
-            {
-                AddSecret(secret);
-            }
-        }
+        _knownSecrets = knownSecrets?
+            .Where(static secret => !string.IsNullOrEmpty(secret))
+            .Distinct(StringComparer.Ordinal)
+            .OrderByDescending(static secret => secret.Length)
+            .ToArray() ?? [];
     }
 
     public void AddSecret(string? secret)
     {
-        if (!string.IsNullOrEmpty(secret))
+        if (string.IsNullOrEmpty(secret))
         {
-            _knownSecrets.TryAdd(secret, 0);
+            return;
+        }
+
+        lock (_secretLock)
+        {
+            if (!_knownSecrets.Contains(secret, StringComparer.Ordinal))
+            {
+                // Readers can finish redacting with the prior immutable snapshot.
+                var updated = _knownSecrets.Append(secret).OrderByDescending(static item => item.Length).ToArray();
+                Volatile.Write(ref _knownSecrets, updated);
+            }
         }
     }
 
@@ -52,7 +60,7 @@ public sealed class SecretRedactor
         ArgumentNullException.ThrowIfNull(value);
 
         var redacted = StandaloneCredential.Replace(value, "[REDACTED]");
-        foreach (var secret in _knownSecrets.Keys.OrderByDescending(static item => item.Length))
+        foreach (var secret in Volatile.Read(ref _knownSecrets))
         {
             redacted = redacted.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
         }

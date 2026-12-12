@@ -105,6 +105,37 @@ public sealed class AutoscalerTelemetryConfigurationTests
     }
 
     [Fact]
+    public void Redact_MatchesLongestKnownValueFirstIncludingLaterAdditions()
+    {
+        var redactor = new SecretRedactor(["sample", "sample-one", string.Empty, "sample"]);
+        Assert.Equal("[REDACTED] [REDACTED] SAMPLE", redactor.Redact("sample-one sample SAMPLE"));
+
+        redactor.AddSecret("sample-one-two");
+        redactor.AddSecret("sample-one-two");
+        redactor.AddSecret(null);
+        redactor.AddSecret(string.Empty);
+        Assert.Equal("[REDACTED] [REDACTED] [REDACTED]", redactor.Redact("sample-one-two sample-one sample"));
+    }
+
+    [Fact]
+    public async Task Redact_ConcurrentAdditionsPublishCompleteSnapshotsWithoutLosingValues()
+    {
+        var redactor = new SecretRedactor(["initial-value"]);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var values = Enumerable.Range(0, 32).Select(static index => $"synthetic-{index:D2}").ToArray();
+        var writers = values.Select(async value =>
+        {
+            await start.Task;
+            redactor.AddSecret(value);
+            Assert.Equal("[REDACTED] [REDACTED]", redactor.Redact($"initial-value {value}"));
+        }).ToArray();
+
+        start.SetResult();
+        await Task.WhenAll(writers).WaitAsync(TestContext.Current.CancellationToken);
+        Assert.All(values, value => Assert.Equal("[REDACTED]", redactor.Redact(value)));
+    }
+
+    [Fact]
     public void Bind_PreservesNonSecretOtlpHeaderValuesInLogText()
     {
         IConfigurationRoot configuration = Configuration(
