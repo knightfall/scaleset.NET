@@ -117,12 +117,12 @@ public sealed partial class ScaleSetMessageHandler
                 gate.Release();
             }
 
-            var operations = await _journal.ReadActiveAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await ActiveRunnerSnapshot.ReadAsync(_journal, cancellationToken).ConfigureAwait(false);
             lock (_drainSync)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return IsDrainQuiescent() && !operations.Any(static operation => operation.Stage == RunnerLifecycleStage.Busy)
-                    ? operations
+                return IsDrainQuiescent() && !snapshot.HasBusyRunner
+                    ? snapshot.Operations
                     : null;
             }
         }
@@ -197,7 +197,7 @@ public sealed partial class ScaleSetMessageHandler
         {
             deferredSettlement = _deferredSettlementTask;
             needsSettlement = _admissionTrimPending || _deferredPermitReleases.Count != 0
-                || _capacity.DemandRegistry.GetAdmissionPermits(_scope.ScaleSetKey).Count != 0;
+                || _capacity.DemandRegistry.CountAdmissionPermits(_scope.ScaleSetKey) != 0;
         }
 
         using CancellationTokenSource deadline = new(AdmissionSettlementTimeout, timeProvider);

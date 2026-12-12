@@ -15,8 +15,8 @@ public sealed class MessageSessionClient : IMessageSession
     private readonly string _ownerName;
     private readonly object _lifecycleSync = new();
     private readonly object _refreshSync = new();
-    private RunnerScaleSetSession _session;
-    private TaskCompletionSource _operationsDrained = CreateCompletedSource();
+    private QueueSession _session;
+    private TaskCompletionSource? _operationsDrained;
     private TaskCompletionSource? _closeCompletion;
     private RefreshFlight? _refreshFlight;
     private int _activeOperations;
@@ -31,11 +31,11 @@ public sealed class MessageSessionClient : IMessageSession
         _client = client;
         _scaleSetId = scaleSetId;
         _ownerName = ownerName;
-        _session = session;
+        _session = new QueueSession(session);
     }
 
     /// <inheritdoc />
-    public RunnerScaleSetSession Session => Volatile.Read(ref _session);
+    public RunnerScaleSetSession Session => Volatile.Read(ref _session).Snapshot;
 
     /// <inheritdoc />
     public Task<RunnerScaleSetMessage?> GetMessageAsync(
@@ -45,27 +45,21 @@ public sealed class MessageSessionClient : IMessageSession
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxCapacity);
         return ExecuteWithQueueRefreshAsync(
-            async (session, token) =>
+            (session, token) =>
             {
-                var queueUri = GetQueueUri(session);
-                if (lastMessageId > 0)
-                {
-                    queueUri = SetQueryParameter(queueUri, "lastMessageId", lastMessageId.ToString(CultureInfo.InvariantCulture));
-                }
-
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["X-ScaleSetMaxCapacity"] = maxCapacity.ToString(CultureInfo.InvariantCulture),
                 };
-                return await _client.SendQueueAsync<RunnerScaleSetMessage>(
+                return _client.SendQueueAsync<RunnerScaleSetMessage>(
                     HttpMethod.Get,
-                    queueUri,
-                    session.MessageQueueAccessToken!,
+                    session.PollUri(lastMessageId),
+                    session.Snapshot.MessageQueueAccessToken!,
                     body: null,
                     headers: headers,
                     allowAccepted: true,
                     token,
-                    response => RunnerScaleSetMessageParser.Parse(response)).ConfigureAwait(false);
+                    static response => RunnerScaleSetMessageParser.ParseOwned(response));
             },
             cancellationToken);
     }
@@ -76,11 +70,10 @@ public sealed class MessageSessionClient : IMessageSession
         return ExecuteWithQueueRefreshAsync(
             async (session, token) =>
             {
-                var messageUri = AppendPathSegment(GetQueueUri(session), messageId.ToString(CultureInfo.InvariantCulture));
                 await _client.SendQueueAsync(
                     HttpMethod.Delete,
-                    messageUri,
-                    session.MessageQueueAccessToken!,
+                    session.MessageUri(messageId),
+                    session.Snapshot.MessageQueueAccessToken!,
                     body: null,
                     headers: null,
                     allowAccepted: false,
@@ -110,7 +103,7 @@ public sealed class MessageSessionClient : IMessageSession
                     expectedStatus: 200,
                     token,
                     response => DeserializeResponse<AcquireJobsResponse>(response),
-                    bearerTokenOverride: session.MessageQueueAccessToken).ConfigureAwait(false);
+                    bearerTokenOverride: session.Snapshot.MessageQueueAccessToken).ConfigureAwait(false);
                 return result.Value is null ? Array.Empty<long>() : Array.AsReadOnly(result.Value.ToArray());
             },
             cancellationToken);
@@ -138,7 +131,11 @@ public sealed class MessageSessionClient : IMessageSession
                 _lifecycleState = SessionLifecycleState.Closing;
                 completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _closeCompletion = completion;
-                operationsDrained = _operationsDrained.Task;
+                if (_activeOperations != 0)
+                {
+                    _operationsDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    operationsDrained = _operationsDrained.Task;
+                }
                 ownsClose = true;
             }
         }
@@ -186,24 +183,24 @@ public sealed class MessageSessionClient : IMessageSession
     }
 
     private async Task<TResult> ExecuteWithQueueRefreshAsync<TResult>(
-        Func<RunnerScaleSetSession, CancellationToken, Task<TResult>> operation,
+        Func<QueueSession, CancellationToken, Task<TResult>> operation,
         CancellationToken cancellationToken)
     {
         BeginOperation();
         try
         {
-            var expiredSession = Session;
+            var expiredSession = Volatile.Read(ref _session);
             try
             {
                 return await operation(expiredSession, cancellationToken).ConfigureAwait(false);
             }
             catch (ScaleSetApiException exception) when (IsQueueUnauthorized(exception))
             {
-                await RefreshSessionAsync(expiredSession, cancellationToken).ConfigureAwait(false);
+                await RefreshSessionAsync(expiredSession.Snapshot, cancellationToken).ConfigureAwait(false);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return await operation(Session, cancellationToken).ConfigureAwait(false);
+            return await operation(Volatile.Read(ref _session), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -285,7 +282,7 @@ public sealed class MessageSessionClient : IMessageSession
                 throw new InvalidDataException("A queue token refresh returned a different message session.");
             }
 
-            Volatile.Write(ref _session, refreshedSession);
+            Volatile.Write(ref _session, new QueueSession(refreshedSession));
         }
         catch (OperationCanceledException exception)
         {
@@ -344,10 +341,7 @@ public sealed class MessageSessionClient : IMessageSession
                 throw new ObjectDisposedException(nameof(MessageSessionClient), "The message session is closing or closed.");
             }
 
-            if (_activeOperations++ == 0)
-            {
-                _operationsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
+            _activeOperations++;
         }
     }
 
@@ -357,26 +351,10 @@ public sealed class MessageSessionClient : IMessageSession
         {
             if (--_activeOperations == 0)
             {
-                _operationsDrained.TrySetResult();
+                _operationsDrained?.TrySetResult();
+                _operationsDrained = null;
             }
         }
-    }
-
-    private static TaskCompletionSource CreateCompletedSource()
-    {
-        var source = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        source.SetResult();
-        return source;
-    }
-
-    private static Uri GetQueueUri(RunnerScaleSetSession session)
-    {
-        if (!Uri.TryCreate(session.MessageQueueUrl, UriKind.Absolute, out var queueUri))
-        {
-            throw new InvalidDataException("The message session contains an invalid queue URL.");
-        }
-
-        return queueUri;
     }
 
     private static RunnerScaleSetSession ValidateSession(
@@ -455,28 +433,36 @@ public sealed class MessageSessionClient : IMessageSession
             ? response[3..]
             : response;
 
-    private static Uri SetQueryParameter(Uri uri, string name, string value)
+    /// <summary>Publishes the address and token together, including when a refresh moves the queue.</summary>
+    private sealed class QueueSession
     {
-        var retainedParameters = uri.Query
-            .TrimStart('?')
-            .Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(parameter => !string.Equals(
-                WebUtility.UrlDecode(parameter.Split('=', 2)[0]),
-                name,
-                StringComparison.Ordinal))
-            .ToList();
-        retainedParameters.Add($"{Uri.EscapeDataString(name)}={Uri.EscapeDataString(value)}");
+        private readonly Uri _queueUri;
+        private readonly string _cursorPrefix;
+        private readonly string _messagePrefix;
 
-        var query = string.Join('&', retainedParameters);
-        var baseUri = uri.GetLeftPart(UriPartial.Path);
-        return new Uri(query.Length == 0 ? baseUri : $"{baseUri}?{query}", UriKind.Absolute);
-    }
+        internal QueueSession(RunnerScaleSetSession snapshot)
+        {
+            Snapshot = snapshot;
+            _queueUri = new Uri(snapshot.MessageQueueUrl!, UriKind.Absolute);
+            string path = _queueUri.GetLeftPart(UriPartial.Path);
+            _messagePrefix = path.TrimEnd('/') + "/";
 
-    private static Uri AppendPathSegment(Uri uri, string segment)
-    {
-        var baseUri = uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
-        var appendedUri = $"{baseUri}/{Uri.EscapeDataString(segment)}{uri.Query}";
-        return new Uri(appendedUri, UriKind.Absolute);
+            var retained = _queueUri.Query.TrimStart('?')
+                .Split('&', StringSplitOptions.RemoveEmptyEntries)
+                .Where(static parameter => !string.Equals(
+                    WebUtility.UrlDecode(parameter.Split('=', 2)[0]), "lastMessageId", StringComparison.Ordinal));
+            string query = string.Join('&', retained);
+            _cursorPrefix = query.Length == 0 ? $"{path}?lastMessageId=" : $"{path}?{query}&lastMessageId=";
+        }
+
+        internal RunnerScaleSetSession Snapshot { get; }
+
+        internal Uri PollUri(long lastMessageId) => lastMessageId > 0
+            ? new Uri(_cursorPrefix + lastMessageId.ToString(CultureInfo.InvariantCulture), UriKind.Absolute)
+            : _queueUri;
+
+        internal Uri MessageUri(long messageId) =>
+            new(_messagePrefix + messageId.ToString(CultureInfo.InvariantCulture) + _queueUri.Query, UriKind.Absolute);
     }
 
     private enum SessionLifecycleState

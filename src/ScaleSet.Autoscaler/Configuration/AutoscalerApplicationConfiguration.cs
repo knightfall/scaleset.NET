@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 
 namespace ScaleSet.Autoscaler.Configuration;
 
@@ -31,7 +32,7 @@ public static class AutoscalerApplicationConfiguration
         var builder = new ConfigurationBuilder()
             .AddInMemoryCollection(Defaults)
             .AddInMemoryCollection(MapOpenTelemetryVariables(standardEnvironment))
-            .AddEnvironmentVariables(ProductPrefix);
+            .Add(new ProductSource());
 
         return builder.Build();
     }
@@ -49,7 +50,7 @@ public static class AutoscalerApplicationConfiguration
         var builder = new ConfigurationBuilder()
             .AddInMemoryCollection(Defaults)
             .AddInMemoryCollection(MapOpenTelemetryVariables(variables))
-            .AddInMemoryCollection(MapProductVariables(variables));
+            .Add(new ProductSource(MapProductVariables(variables)));
 
         return builder.Build();
     }
@@ -119,6 +120,71 @@ public static class AutoscalerApplicationConfiguration
             {
                 yield return new KeyValuePair<string, string?>(key, entry.Value as string);
             }
+        }
+    }
+
+    private sealed class ProductSource(Dictionary<string, string?>? snapshot = null) : IConfigurationSource
+    {
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => new ProductProvider(snapshot);
+    }
+
+    /// <summary>Indexes product keys so walking a fleet does not rescan every setting for every section.</summary>
+    private sealed class ProductProvider(Dictionary<string, string?>? snapshot)
+        : EnvironmentVariablesConfigurationProvider(ProductPrefix)
+    {
+        private Dictionary<string, List<string>>? _children;
+
+        public override void Load()
+        {
+            if (snapshot is null)
+            {
+                // Keep the framework's prefix normalization and environment reload behavior.
+                base.Load();
+            }
+            else
+            {
+                // Like the in-memory provider, keep edits to the supplied snapshot across reloads.
+                Data = snapshot;
+            }
+
+            Dictionary<string, List<string>> children = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in Data.Keys)
+            {
+                for (string path = key; ConfigurationPath.GetParentPath(path) is { } parent; path = parent)
+                {
+                    if (!children.TryGetValue(parent, out var names))
+                    {
+                        names = [];
+                        children.Add(parent, names);
+                    }
+
+                    names.Add(ConfigurationPath.GetSectionKey(path));
+                }
+            }
+
+            Volatile.Write(ref _children, children);
+        }
+
+        public override void Set(string key, string? value)
+        {
+            base.Set(key, value);
+            // A programmatic edit can introduce a new branch. Use the base scan until the next load.
+            Volatile.Write(ref _children, null);
+        }
+
+        public override IEnumerable<string> GetChildKeys(IEnumerable<string> earlierKeys, string? parentPath)
+        {
+            var children = Volatile.Read(ref _children);
+            if (parentPath is null || children is null)
+            {
+                return base.GetChildKeys(earlierKeys, parentPath);
+            }
+
+            // Retain duplicates and provider order until the framework merges the layers.
+            List<string> keys = children.TryGetValue(parentPath, out var names) ? new(names) : [];
+            keys.AddRange(earlierKeys);
+            keys.Sort(ConfigurationKeyComparer.Instance);
+            return keys;
         }
     }
 }

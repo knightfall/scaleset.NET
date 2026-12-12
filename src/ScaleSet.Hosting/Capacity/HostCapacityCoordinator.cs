@@ -22,6 +22,7 @@ public sealed class HostCapacityCoordinator
     private readonly LinkedList<CapacityOperationKey> _releaseOrder = new();
     private readonly Dictionary<Guid, CapacityOperationKey> _operationIds = new();
     private readonly Guid _coordinatorId = Guid.NewGuid();
+    private HostCapacitySnapshot? _snapshot;
     private long _version;
     private long _nextGeneration;
     private int _roundRobinCursor;
@@ -103,7 +104,7 @@ public sealed class HostCapacityCoordinator
                 demands.Add(new ScaleSetDemand(definition, assigned, desired, current, desiredAdditional, maximumAdditional));
             }
 
-            int[] allocations = AllocateFeasibleCapacity(demands);
+            int[] allocations = AllocateFeasibleCapacity(demands, new ResourceTotals(snapshot.Usage));
             long totalPermits = SumCounts(allocations);
             long totalFeasibleFleetSize = SaturatingAdd(snapshot.Usage.RunnerCount, totalPermits);
             int[] advertisedMaximums = AllocateAdvertisedMaximums(
@@ -112,7 +113,7 @@ public sealed class HostCapacityCoordinator
                 snapshot,
                 totalFeasibleFleetSize,
                 IsHostCapacityExceeded(snapshot.Usage));
-            Dictionary<string, ScaleSetCapacityPlan> setPlans = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, ScaleSetCapacityPlan> setPlans = new(demands.Count, StringComparer.OrdinalIgnoreCase);
             for (int index = 0; index < demands.Count; index++)
             {
                 ScaleSetDemand demand = demands[index];
@@ -286,7 +287,9 @@ public sealed class HostCapacityCoordinator
             CapacityResourceQuantities[] newResources = newGroups
                 .Select(static group => group.Request.Resources)
                 .ToArray();
-            if (!CanFitBatch(CreateAggregate(_occupants.Values), newResources))
+            // This coordinator and version were checked above. The plan's occupancy
+            // still describes the ledger under this lock, including unknown resources.
+            if (!CanFitBatch(new ResourceTotals(plan.Snapshot.Usage), newResources))
             {
                 return Fail(CapacityReservationStatus.InsufficientCapacity);
             }
@@ -598,6 +601,18 @@ public sealed class HostCapacityCoordinator
 
     private HostCapacitySnapshot CreateSnapshotLocked()
     {
+        if (_snapshot is { } cached && cached.Version == _version)
+        {
+            // Creation leases are acquired and released independently of ledger revisions.
+            int active = CreationConcurrencyGate.ActiveLeases;
+            if (cached.ActiveCreationLeases != active)
+            {
+                _snapshot = cached with { ActiveCreationLeases = active };
+            }
+
+            return _snapshot;
+        }
+
         CapacityAccumulator total = new();
         Dictionary<string, CapacityAccumulator> byScaleSet = new(StringComparer.OrdinalIgnoreCase);
         foreach (Occupant occupant in _occupants.Values)
@@ -613,21 +628,22 @@ public sealed class HostCapacityCoordinator
             accumulator.Add(occupant.Resources, occupant.State);
         }
 
-        Dictionary<string, ScaleSetCapacityUsageSnapshot> setSnapshots = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, ScaleSetCapacityUsageSnapshot> setSnapshots = new(byScaleSet.Count, StringComparer.OrdinalIgnoreCase);
         foreach ((string key, CapacityAccumulator accumulator) in byScaleSet)
         {
             setSnapshots.Add(key, new ScaleSetCapacityUsageSnapshot(key, accumulator.ToSnapshot()));
         }
 
-        return new HostCapacitySnapshot(
+        _snapshot = new HostCapacitySnapshot(
             _version,
             total.ToSnapshot(),
             new ReadOnlyDictionary<string, ScaleSetCapacityUsageSnapshot>(setSnapshots),
             CreationConcurrencyGate.ActiveLeases,
             _limits.CreationConcurrency);
+        return _snapshot;
     }
 
-    private int[] AllocateFeasibleCapacity(IReadOnlyList<ScaleSetDemand> demands)
+    private int[] AllocateFeasibleCapacity(IReadOnlyList<ScaleSetDemand> demands, ResourceTotals used)
     {
         int[] allocations = new int[demands.Count];
         if (demands.Count == 0)
@@ -635,12 +651,12 @@ public sealed class HostCapacityCoordinator
             return allocations;
         }
 
-        long[] remaining = demands.Select(static demand => demand.MaximumAdditional).ToArray();
-        CapacityAccumulator used = CreateAggregate(_occupants.Values);
+        long[] remaining = new long[demands.Count];
         int[] order = new int[demands.Count];
         bool[] active = new bool[demands.Count];
         for (int index = 0; index < demands.Count; index++)
         {
+            remaining[index] = demands[index].MaximumAdditional;
             active[index] = remaining[index] > 0;
         }
 
@@ -738,11 +754,11 @@ public sealed class HostCapacityCoordinator
 
             if (fullRounds > 0)
             {
-                foreach (int index in order.Take(orderedCount))
+                foreach (int index in order.AsSpan(0, orderedCount))
                 {
                     allocations[index] = checked(allocations[index] + (int)fullRounds);
                     remaining[index] -= fullRounds;
-                    used.Add(demands[index].Definition.RunnerResources, CapacityOccupancyState.Reserved, fullRounds);
+                    used.Add(demands[index].Definition.RunnerResources, fullRounds);
                     if (remaining[index] == 0)
                     {
                         active[index] = false;
@@ -765,7 +781,7 @@ public sealed class HostCapacityCoordinator
 
                 allocations[index] = checked(allocations[index] + 1);
                 remaining[index]--;
-                used.Add(demands[index].Definition.RunnerResources, CapacityOccupancyState.Reserved, 1);
+                used.Add(demands[index].Definition.RunnerResources, 1);
                 start = (index + 1) % demands.Count;
                 madeProgress = true;
                 if (remaining[index] == 0)
@@ -846,7 +862,7 @@ public sealed class HostCapacityCoordinator
 
             if (fullRounds > 0)
             {
-                foreach (int index in order.Take(orderCount))
+                foreach (int index in order.AsSpan(0, orderCount))
                 {
                     advertised[index] = checked(advertised[index] + (int)fullRounds);
                 }
@@ -900,14 +916,15 @@ public sealed class HostCapacityCoordinator
     private static long GetKnownUsableAndPendingCount(CapacityUsageSnapshot usage)
     {
         long count = 0;
-        foreach (CapacityOccupancyState state in new[]
-        {
+        ReadOnlySpan<CapacityOccupancyState> usableStates =
+        [
             CapacityOccupancyState.Reserved,
             CapacityOccupancyState.JitIssued,
             CapacityOccupancyState.Creating,
             CapacityOccupancyState.Starting,
             CapacityOccupancyState.Idle,
-        })
+        ];
+        foreach (CapacityOccupancyState state in usableStates)
         {
             count = SaturatingAdd(count, usage.StateCounts.GetValueOrDefault(state));
         }
@@ -929,7 +946,7 @@ public sealed class HostCapacityCoordinator
     private static long SaturatingAdd(long left, long right) =>
         left > long.MaxValue - right ? long.MaxValue : left + right;
 
-    private bool CanFitOne(CapacityAccumulator used, CapacityResourceQuantities resources)
+    private bool CanFitOne(ResourceTotals used, CapacityResourceQuantities resources)
     {
         if (_limits.MaxTotalRunners is int maxRunners && used.RunnerCount >= maxRunners)
         {
@@ -965,7 +982,7 @@ public sealed class HostCapacityCoordinator
         return true;
     }
 
-    private bool CanFitBatch(CapacityAccumulator used, CapacityResourceQuantities[] resources)
+    private bool CanFitBatch(ResourceTotals used, CapacityResourceQuantities[] resources)
     {
         if (_limits.MaxTotalRunners is int maxRunners
             && (used.RunnerCount > maxRunners || resources.Length > maxRunners - used.RunnerCount))
@@ -1091,17 +1108,6 @@ public sealed class HostCapacityCoordinator
 
         decimal floored = decimal.Floor(value);
         return floored >= long.MaxValue ? long.MaxValue : (long)floored;
-    }
-
-    private static CapacityAccumulator CreateAggregate(IEnumerable<Occupant> occupants)
-    {
-        CapacityAccumulator accumulator = new();
-        foreach (Occupant occupant in occupants)
-        {
-            accumulator.Add(occupant.Resources, occupant.State);
-        }
-
-        return accumulator;
     }
 
     private CapacityReservationLease[] MapInputLeases(
@@ -1257,8 +1263,34 @@ public sealed class HostCapacityCoordinator
 
     private sealed class CapacityAccumulator
     {
+        private static readonly CapacityOccupancyState[] States = Enum.GetValues<CapacityOccupancyState>();
         private readonly Dictionary<CapacityOccupancyState, long> _stateCounts =
-            Enum.GetValues<CapacityOccupancyState>().ToDictionary(static state => state, static _ => 0L);
+            States.ToDictionary(static state => state, static _ => 0L);
+        private ResourceTotals _totals;
+
+        public void Add(CapacityResourceQuantities resources, CapacityOccupancyState state)
+        {
+            _stateCounts[state] = checked(_stateCounts[state] + 1);
+            _totals.Add(resources, 1);
+        }
+
+        public CapacityUsageSnapshot ToSnapshot() =>
+            _totals.ToSnapshot(new ReadOnlyDictionary<CapacityOccupancyState, long>(_stateCounts));
+    }
+
+    /// <summary>Value copy for projecting allocations without changing the captured ledger.</summary>
+    private struct ResourceTotals
+    {
+        public ResourceTotals(CapacityUsageSnapshot usage)
+        {
+            RunnerCount = usage.RunnerCount;
+            CpuUsed = usage.KnownCpuCoresUsed ?? decimal.MaxValue;
+            MemoryUsed = usage.KnownMemoryMiBUsed ?? long.MaxValue;
+            UnknownCpuCount = usage.UnknownCpuCount;
+            UnknownMemoryCount = usage.UnknownMemoryCount;
+            CpuOverflowed = usage.CpuOverflowed;
+            MemoryOverflowed = usage.MemoryOverflowed;
+        }
 
         public long RunnerCount { get; private set; }
 
@@ -1274,20 +1306,15 @@ public sealed class HostCapacityCoordinator
 
         public bool MemoryOverflowed { get; private set; }
 
-        public void Add(
-            CapacityResourceQuantities resources,
-            CapacityOccupancyState state,
-            long count = 1)
+        public void Add(CapacityResourceQuantities resources, long count)
         {
             RunnerCount = checked(RunnerCount + count);
-            _stateCounts[state] = checked(_stateCounts.GetValueOrDefault(state) + count);
             AddResource(resources.CpuCores, count);
             AddMemory(resources.MemoryMiB, count);
         }
 
-        public CapacityUsageSnapshot ToSnapshot()
+        public readonly CapacityUsageSnapshot ToSnapshot(IReadOnlyDictionary<CapacityOccupancyState, long> states)
         {
-            Dictionary<CapacityOccupancyState, long> states = new(_stateCounts);
             return new CapacityUsageSnapshot(
                 RunnerCount,
                 UnknownCpuCount == 0 && !CpuOverflowed ? CpuUsed : null,
@@ -1298,7 +1325,7 @@ public sealed class HostCapacityCoordinator
                 UnknownMemoryCount,
                 CpuOverflowed,
                 MemoryOverflowed,
-                new ReadOnlyDictionary<CapacityOccupancyState, long>(states));
+                states);
         }
 
         private void AddResource(decimal? cpu, long count)

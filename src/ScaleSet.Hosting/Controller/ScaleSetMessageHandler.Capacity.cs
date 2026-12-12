@@ -155,7 +155,7 @@ public sealed partial class ScaleSetMessageHandler
                 return ([], 0);
             }
 
-            long existingPermits = capacity.DemandRegistry.GetAdmissionPermits(_scope.ScaleSetKey).Count;
+            long existingPermits = capacity.DemandRegistry.CountAdmissionPermits(_scope.ScaleSetKey);
             long actualRunners = Math.Max(0, scaleSetPlan.CurrentRunners - existingPermits);
             long desiredToProvision = Math.Max(0L, (long)scaleSetPlan.DesiredTotalRunners - actualRunners);
             long knownCapacity = GetKnownCapacityCount(plan, _scope.ScaleSetKey);
@@ -578,35 +578,58 @@ public sealed partial class ScaleSetMessageHandler
             return null;
         }
 
-        IReadOnlyList<RunnerOperationState> operations = await _journal.ReadActiveAsync(cancellationToken).ConfigureAwait(false);
-        RunnerOperationState[] idMatches = operations
-            .Where(operation => operation.Identity.Scope == _scope && operation.Identity.GitHubRunnerId == runnerId)
-            .ToArray();
-        RunnerOperationState[] nameMatches = operations
-            .Where(operation => operation.Identity.Scope == _scope
-                && string.Equals(operation.Identity.RunnerName, runnerName, StringComparison.Ordinal))
-            .ToArray();
-        RunnerOperationState[] exactMatches = operations
-            .Where(operation => operation.Identity.Scope == _scope
-                && operation.Identity.GitHubRunnerId == runnerId
-                && string.Equals(operation.Identity.RunnerName, runnerName, StringComparison.Ordinal))
-            .ToArray();
-
-        if (exactMatches.Length != 1)
+        if (_journal is IActiveRunnerLookup lookup)
         {
-            if (exactMatches.Length == 0 && idMatches.Length == 0 && nameMatches.Length == 0)
+            var candidate = await lookup.FindActiveByNameAsync(runnerName, cancellationToken).ConfigureAwait(false);
+            if (candidate is not null && candidate.Identity.Scope == _scope
+                && candidate.Identity.GitHubRunnerId == runnerId
+                && string.Equals(candidate.Identity.RunnerName, runnerName, StringComparison.Ordinal))
             {
-                LogMissingCapacityActivity(_logger, runnerRequestId, runnerId, _scope.ScaleSetKey);
+                return candidate;
             }
-            else
-            {
-                LogConflictingCapacityActivity(_logger, runnerRequestId, runnerId, runnerName, _scope.ScaleSetKey);
-            }
-
-            return null;
         }
 
-        return exactMatches[0];
+        // Custom journals may have duplicate names. On a lookup miss we also
+        // need to distinguish conflicting evidence from an unknown runner.
+        RunnerOperationState? match = null;
+        bool foundIdentity = false;
+        foreach (var operation in await _journal.ReadActiveAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (operation.Identity.Scope != _scope)
+            {
+                continue;
+            }
+
+            bool sameId = operation.Identity.GitHubRunnerId == runnerId;
+            bool sameName = string.Equals(operation.Identity.RunnerName, runnerName, StringComparison.Ordinal);
+            foundIdentity |= sameId || sameName;
+            if (sameId && sameName)
+            {
+                if (match is not null)
+                {
+                    LogConflictingCapacityActivity(_logger, runnerRequestId, runnerId, runnerName, _scope.ScaleSetKey);
+                    return null;
+                }
+
+                match = operation;
+            }
+        }
+
+        if (match is not null)
+        {
+            return match;
+        }
+
+        if (foundIdentity)
+        {
+            LogConflictingCapacityActivity(_logger, runnerRequestId, runnerId, runnerName, _scope.ScaleSetKey);
+        }
+        else
+        {
+            LogMissingCapacityActivity(_logger, runnerRequestId, runnerId, _scope.ScaleSetKey);
+        }
+
+        return null;
     }
 
     private void SetListenerMaximumIfChanged(ScaleSetCapacityContext capacity, int maximum)

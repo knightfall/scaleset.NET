@@ -72,6 +72,7 @@ IAM role authorizes AWS operations.
 ## Documentation
 
 - [Alpha release notes](docs/releases/0.1.0-alpha.2.md)
+- [Runtime performance and benchmarks](docs/performance.md)
 - [Publishing and provenance verification](docs/releases/PUBLISHING.md)
 - [Security policy](SECURITY.md)
 - [Product roadmap](docs/product/ROADMAP.md)

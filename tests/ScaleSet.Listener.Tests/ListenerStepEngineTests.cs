@@ -333,6 +333,36 @@ public sealed class ListenerStepEngineTests
     }
 
     [Fact]
+    public void DeliverySharesOnlyImmutableJobsAndStillSanitizesUnlabelledOffers()
+    {
+        var key = new ScaleSetListenerSessionKey("scope", 1, Guid.NewGuid());
+        JobStartedMessage started = new() { RunnerId = 10, RunnerName = "runner" };
+        List<JobStartedMessage> starts = [started];
+        List<string> labels = [];
+        List<JobAssignedMessage> assigned = [new() { RunnerRequestId = 2, RequestLabels = labels }];
+        JobAvailableMessage offered = new() { RunnerRequestId = 3, AcquireJobUrl = "https://example.invalid/?sig=secret" };
+        var delivery = new ScaleSetListenerDelivery(key, ScaleSetListenerDeliveryKind.Message, DateTimeOffset.UnixEpoch,
+            new RunnerScaleSetMessage
+            {
+                MessageId = 42,
+                JobStartedMessages = starts,
+                JobAssignedMessages = assigned,
+                JobAvailableMessages = [offered],
+            });
+        starts.Clear();
+        labels.Add("late");
+        assigned.Clear();
+
+        var snapshot = Assert.IsType<RunnerScaleSetMessage>(delivery.Message);
+        Assert.Same(started, Assert.Single(snapshot.JobStartedMessages));
+        Assert.Empty(Assert.Single(snapshot.JobAssignedMessages).RequestLabels!);
+        Assert.Empty(Assert.Single(snapshot.JobAvailableMessages).AcquireJobUrl);
+        Assert.DoesNotContain("sig=secret", JsonSerializer.Serialize(delivery), StringComparison.Ordinal);
+        Assert.Throws<NotSupportedException>(() => ((IList<JobStartedMessage>)snapshot.JobStartedMessages).Clear());
+        Assert.Throws<NotSupportedException>(() => ((IList<JobCompletedMessage>)snapshot.JobCompletedMessages).Add(new()));
+    }
+
+    [Fact]
     public async Task OversizedQueuePayloadStopsBeforePersistenceAndPreventsAnotherPoll()
     {
         var h = new EngineFixture();

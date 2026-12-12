@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using ScaleSet.Hosting.Capacity;
 using ScaleSet.Hosting.State;
 
@@ -5,41 +6,33 @@ namespace ScaleSet.Hosting.Controller;
 
 public sealed partial class ScaleSetMessageHandler
 {
-    internal static async Task<IReadOnlyList<RunnerOperationState>> ReadTrackedOperationsAsync(
-        IRunnerStateJournal journal, ScaleSetDemandRegistry registry, CancellationToken cancellationToken)
+    internal static async Task<ImmutableArray<RunnerOperationState>> ReadTrackedOperationsAsync(
+        IRunnerStateJournal journal, ScaleSetDemandRegistry registry, CancellationToken cancellationToken, bool cleanupOnly = false)
     {
-        var active = await journal.ReadActiveAsync(cancellationToken).ConfigureAwait(false);
-        Guid[] trackedIds = registry.GetTrackedOperationIds(journal.Scope.ScaleSetKey);
-        if (trackedIds.Length == 0)
-        {
-            return active;
-        }
+        var snapshot = await ActiveRunnerSnapshot.ReadAsync(journal, cancellationToken).ConfigureAwait(false);
+        var active = cleanupOnly ? snapshot.CleanupCandidates : snapshot.Operations;
+        Guid[] missingIds = registry.GetTrackedOperationIdsExcept(journal.Scope.ScaleSetKey, snapshot.OperationIds);
 
-        HashSet<Guid> activeIds = active.Select(static operation => operation.Identity.OperationId).ToHashSet();
-        var operations = active.ToBuilder();
-        foreach (Guid id in trackedIds)
+        ImmutableArray<RunnerOperationState>.Builder? operations = null;
+        foreach (Guid id in missingIds)
         {
-            if (!activeIds.Contains(id) && await journal.FindAsync(id, cancellationToken).ConfigureAwait(false) is { } operation)
+            if (await journal.FindAsync(id, cancellationToken).ConfigureAwait(false) is { } operation
+                && (!cleanupOnly || ActiveRunnerSnapshot.NeedsCleanup(operation)))
             {
-                operations.Add(operation);
+                (operations ??= active.ToBuilder()).Add(operation);
             }
         }
 
-        return operations.ToImmutable();
+        return operations?.ToImmutable() ?? active;
     }
 
     private async Task ReconcileCompletedOperationsAsync(CancellationToken cancellationToken)
     {
-        IReadOnlyList<RunnerOperationState> operations = await ReadTrackedOperationsAsync(
-            _journal, _capacity.DemandRegistry, cancellationToken).ConfigureAwait(false);
+        var operations = await ReadTrackedOperationsAsync(
+            _journal, _capacity.DemandRegistry, cancellationToken, cleanupOnly: true).ConfigureAwait(false);
 
         foreach (RunnerOperationState operation in operations)
         {
-            if (operation.Stage is not (RunnerLifecycleStage.Completed or RunnerLifecycleStage.Removing or RunnerLifecycleStage.Gone))
-            {
-                continue;
-            }
-
             CapacityReservationLease? lease = _capacity.DemandRegistry.GetCapacityLease(operation.Identity.OperationId);
             if (operation.Stage == RunnerLifecycleStage.Gone && lease is null)
             {

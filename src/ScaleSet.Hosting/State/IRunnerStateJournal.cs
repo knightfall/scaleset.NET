@@ -3,6 +3,50 @@ using ScaleSet.Hosting.Providers;
 
 namespace ScaleSet.Hosting.State;
 
+/// <summary>Optional lookup for journals that enforce unique runner names within a scope.</summary>
+internal interface IActiveRunnerLookup
+{
+    Task<RunnerOperationState?> FindActiveByNameAsync(string runnerName, CancellationToken cancellationToken);
+
+    Task<ActiveRunnerSnapshot> ReadActiveSnapshotAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>Indexes one immutable journal read. The live lease registry is checked separately on every poll.</summary>
+internal sealed class ActiveRunnerSnapshot
+{
+    internal ActiveRunnerSnapshot(ImmutableArray<RunnerOperationState> operations)
+    {
+        Operations = operations;
+        HashSet<Guid> ids = new(operations.Length);
+        ImmutableArray<RunnerOperationState>.Builder? cleanup = null;
+        foreach (var operation in operations)
+        {
+            ids.Add(operation.Identity.OperationId);
+            HasBusyRunner |= operation.Stage == RunnerLifecycleStage.Busy;
+            if (NeedsCleanup(operation))
+            {
+                (cleanup ??= ImmutableArray.CreateBuilder<RunnerOperationState>()).Add(operation);
+            }
+        }
+
+        OperationIds = ids;
+        CleanupCandidates = cleanup?.ToImmutable() ?? [];
+    }
+
+    internal ImmutableArray<RunnerOperationState> Operations { get; }
+    internal IReadOnlySet<Guid> OperationIds { get; }
+    internal ImmutableArray<RunnerOperationState> CleanupCandidates { get; }
+    internal bool HasBusyRunner { get; }
+
+    internal static bool NeedsCleanup(RunnerOperationState operation) =>
+        operation.Stage is RunnerLifecycleStage.Completed or RunnerLifecycleStage.Removing or RunnerLifecycleStage.Gone;
+
+    internal static async Task<ActiveRunnerSnapshot> ReadAsync(IRunnerStateJournal journal, CancellationToken cancellationToken) =>
+        journal is IActiveRunnerLookup lookup
+            ? await lookup.ReadActiveSnapshotAsync(cancellationToken).ConfigureAwait(false)
+            : new ActiveRunnerSnapshot(await journal.ReadActiveAsync(cancellationToken).ConfigureAwait(false));
+}
+
 /// <summary>Persists non-secret runner operation state for one ownership scope.</summary>
 public interface IRunnerStateJournal : IAsyncDisposable
 {

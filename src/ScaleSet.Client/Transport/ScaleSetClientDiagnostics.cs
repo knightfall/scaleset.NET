@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
@@ -124,51 +125,54 @@ internal static partial class ScaleSetClientDiagnostics
     {
         if (response.Content is null)
         {
-            return new ResponseBodyReadResult([], false, false, ResponseBodyReadFailure.None);
+            return ResponseBodyReadResult.Empty;
         }
 
-        await using MemoryStream memory = new();
-        byte[] buffer = new byte[8192];
-        bool truncated = false;
+        // Accumulate full blocks without copying earlier data as the body grows.
+        // Only the final, exact-length snapshot leaves this method.
+        const int readSize = 8192;
+        const int maximumBlockSize = 64 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(readSize);
+        List<byte[]>? fullBlocks = null;
+        int offset = 0;
         int totalRead = 0;
+        bool truncated = false;
 
         try
         {
             await using Stream stream = await response.Content.ReadAsStreamAsync(attemptLinkedToken).ConfigureAwait(false);
             while (true)
             {
-                int remainingWithProbe = maxBytes == int.MaxValue
-                    ? buffer.Length
-                    : Math.Min(buffer.Length, (maxBytes + 1) - totalRead);
-                if (remainingWithProbe <= 0)
+                // Probe one extra byte even for a missing or inaccurate Content-Length.
+                long remainingWithProbe = (long)maxBytes - totalRead + 1;
+                if (offset == buffer.Length)
                 {
-                    truncated = true;
-                    break;
+                    int nextSize = (int)Math.Min(remainingWithProbe, Math.Min(2L * buffer.Length, maximumBlockSize));
+                    var next = ArrayPool<byte>.Shared.Rent(nextSize);
+                    (fullBlocks ??= []).Add(buffer);
+                    buffer = next;
+                    offset = 0;
                 }
 
-                int read = await stream.ReadAsync(buffer.AsMemory(0, remainingWithProbe), attemptLinkedToken).ConfigureAwait(false);
+                int requested = (int)Math.Min(remainingWithProbe, Math.Min(buffer.Length - offset, readSize));
+                int read = await stream.ReadAsync(buffer.AsMemory(offset, requested), attemptLinkedToken).ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
                 }
 
-                if (maxBytes != int.MaxValue && totalRead + read > maxBytes)
+                if (read > maxBytes - totalRead)
                 {
-                    int writable = maxBytes - totalRead;
-                    if (writable > 0)
-                    {
-                        memory.Write(buffer, 0, writable);
-                    }
-
+                    totalRead = maxBytes;
                     truncated = true;
                     break;
                 }
 
-                memory.Write(buffer, 0, read);
+                offset += read;
                 totalRead += read;
             }
 
-            return new ResponseBodyReadResult(memory.ToArray(), truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
+            return new ResponseBodyReadResult(CopyBody(), truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
         {
@@ -180,15 +184,46 @@ internal static partial class ScaleSetClientDiagnostics
         }
         catch (OperationCanceledException) when (maxElapsedToken.IsCancellationRequested)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.MaxElapsed);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.MaxElapsed);
         }
         catch (OperationCanceledException)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.AttemptTimedOut);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.AttemptTimedOut);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.ReadError);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.ReadError);
+        }
+        finally
+        {
+            if (fullBlocks is not null)
+            {
+                foreach (var block in fullBlocks)
+                {
+                    ArrayPool<byte>.Shared.Return(block, clearArray: true);
+                }
+            }
+
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+
+        byte[] CopyBody()
+        {
+            if (fullBlocks is null)
+            {
+                return buffer.AsSpan(0, totalRead).ToArray();
+            }
+
+            byte[] body = new byte[totalRead];
+            int written = 0;
+            foreach (var block in fullBlocks)
+            {
+                block.CopyTo(body, written);
+                written += block.Length;
+            }
+
+            buffer.AsSpan(0, totalRead - written).CopyTo(body.AsSpan(written));
+            return body;
         }
     }
 
@@ -362,7 +397,9 @@ internal static partial class ScaleSetClientDiagnostics
         bool truncated,
         IReadOnlyCollection<string>? knownSecrets = null)
     {
-        if (body.IsEmpty && !truncated)
+        // A malformed 2xx response can be much larger than a captured HTTP error.
+        // Omit its preview rather than redacting an incomplete JSON fragment.
+        if ((body.IsEmpty && !truncated) || body.Length > MaximumErrorBodyBytes)
         {
             return null;
         }
@@ -404,7 +441,7 @@ internal static partial class ScaleSetClientDiagnostics
         return sanitized;
     }
 
-    internal static ScaleSetDomainError? ParseDomainError(ReadOnlySpan<byte> body)
+    internal static ScaleSetDomainError? ParseDomainError(ReadOnlyMemory<byte> body)
     {
         if (body.IsEmpty)
         {
@@ -413,7 +450,7 @@ internal static partial class ScaleSetClientDiagnostics
 
         try
         {
-            using var document = JsonDocument.Parse(body.ToArray());
+            using var document = JsonDocument.Parse(body);
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
                 !document.RootElement.TryGetProperty("typeName", out var typeName) ||
                 typeName.ValueKind != JsonValueKind.String)
@@ -604,7 +641,10 @@ internal static partial class ScaleSetClientDiagnostics
         byte[] RawBytes,
         bool Truncated,
         bool IsIncomplete,
-        ResponseBodyReadFailure Failure);
+        ResponseBodyReadFailure Failure)
+    {
+        internal static ResponseBodyReadResult Empty => new([], false, false, ResponseBodyReadFailure.None);
+    }
 
     internal sealed record RateLimitClassification(
         ScaleSetRateLimitKind Kind,

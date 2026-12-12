@@ -636,16 +636,15 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
                     int retryIntervalMs = 250;
                     if (await handler.TryReadDrainedOperationsAsync(bounded.Token).ConfigureAwait(false) is { } snapshot)
                     {
-                        var protectedOperations = snapshot.Where(RequiresDrainEvidence).ToArray();
-                        if (protectedOperations.Length == 0)
+                        if (!snapshot.Any(RequiresDrainEvidence))
                         {
                             return true;
                         }
 
                         if (wait && _client is IScaleSetRunnerIdleLookup lookup
-                            && protectedOperations.All(static operation => operation.Stage == RunnerLifecycleStage.Starting))
+                            && snapshot.All(static operation => !RequiresDrainEvidence(operation) || operation.Stage == RunnerLifecycleStage.Starting))
                         {
-                            if (await VerifyWarmRunnersAsync(handler, lookup, protectedOperations, bounded.Token).ConfigureAwait(false))
+                            if (await VerifyWarmRunnersAsync(handler, lookup, snapshot, bounded.Token).ConfigureAwait(false))
                             {
                                 return true;
                             }
@@ -671,11 +670,16 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
         private static async Task<bool> VerifyWarmRunnersAsync(
             ScaleSetMessageHandler handler,
             IScaleSetRunnerIdleLookup lookup,
-            IReadOnlyList<RunnerOperationState> protectedOperations,
+            ImmutableArray<RunnerOperationState> snapshot,
             CancellationToken cancellationToken)
         {
-            foreach (RunnerOperationState operation in protectedOperations)
+            foreach (RunnerOperationState operation in snapshot)
             {
+                if (!RequiresDrainEvidence(operation))
+                {
+                    continue;
+                }
+
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!await lookup.IsRunnerIdleAsync(operation.Identity, cancellationToken).ConfigureAwait(false))
                 {
@@ -684,8 +688,18 @@ public sealed partial class ScaleSetRuntimeFactory : IScaleSetRuntimeFactory
             }
 
             // A delivery can change the durable revision while an idle lookup is in flight.
-            return await handler.TryReadDrainedOperationsAsync(cancellationToken).ConfigureAwait(false) is { } current
-                && current.Where(RequiresDrainEvidence).All(protectedOperations.Contains);
+            if (await handler.TryReadDrainedOperationsAsync(cancellationToken).ConfigureAwait(false) is not { } current)
+            {
+                return false;
+            }
+
+            if (current == snapshot)
+            {
+                return true;
+            }
+
+            var verified = snapshot.Where(RequiresDrainEvidence).ToHashSet();
+            return current.Where(RequiresDrainEvidence).All(verified.Contains);
         }
 
         private static bool RequiresDrainEvidence(RunnerOperationState operation) => operation.ProviderResourceId is not null

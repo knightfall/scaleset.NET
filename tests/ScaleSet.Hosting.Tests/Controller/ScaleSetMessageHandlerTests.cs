@@ -836,6 +836,70 @@ public sealed class ScaleSetMessageHandlerTests
         Assert.Equal(2, fixture.Provider.CreateCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandleAsync_ResolvesOnlyExactActiveIdentitiesAcrossAJobBatch(bool useFileLookup)
+    {
+        using TemporaryStateDirectory directory = new();
+        var scope = CreateScope();
+        var token = TestContext.Current.CancellationToken;
+        var logger = new AdmissionTestLogger();
+        await using Fixture fixture = await Fixture.CreateAsync(directory.Path, scope, logger: logger,
+            afterActiveRead: useFileLookup ? null : static () => { });
+        RunnerIdentity first = new(scope, Guid.NewGuid(), "Runner", 101);
+        RunnerIdentity second = new(scope, Guid.NewGuid(), "runner", 102);
+        RunnerIdentity gone = new(scope, Guid.NewGuid(), "gone", 103);
+        await fixture.Journal.WriteAsync(new(first, RunnerLifecycleStage.Starting, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(second, RunnerLifecycleStage.Starting, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(gone, RunnerLifecycleStage.Gone, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Handler.HandleAsync(new RunnerScaleSetMessage
+        {
+            JobStartedMessages =
+            [
+                new() { RunnerRequestId = 1, RunnerId = 101, RunnerName = "runner" },
+                new() { RunnerRequestId = 2, RunnerId = 102, RunnerName = "unknown" },
+                new() { RunnerRequestId = 3, RunnerId = 103, RunnerName = "gone" },
+                new() { RunnerRequestId = 4, RunnerId = 101, RunnerName = "Runner" },
+                new() { RunnerRequestId = 4, RunnerId = 101, RunnerName = "Runner" },
+            ],
+        }, token);
+
+        Assert.Equal([4, 4, 3], logger.Events);
+        var busy = Assert.IsType<RunnerOperationState>(await fixture.Journal.FindAsync(first.OperationId, token));
+        Assert.Equal(RunnerLifecycleStage.Busy, busy.Stage);
+        Assert.Equal(1, busy.Revision);
+        Assert.Equal(RunnerLifecycleStage.Starting, (await fixture.Journal.FindAsync(second.OperationId, token))?.Stage);
+        Assert.Equal(RunnerLifecycleStage.Gone, (await fixture.Journal.FindAsync(gone.OperationId, token))?.Stage);
+    }
+
+    [Fact]
+    public async Task EmptyPollRechecksLeasesForTerminalOperationsAfterCachingTheActiveRows()
+    {
+        using TemporaryStateDirectory directory = new();
+        var scope = CreateScope();
+        var capacity = CreateCapacityContext(scope);
+        var token = TestContext.Current.CancellationToken;
+        await using var fixture = await Fixture.CreateAsync(directory.Path, scope, capacity);
+        RunnerIdentity gone = new(scope, Guid.NewGuid(), "gone", 101, capacity.Resources);
+        RunnerIdentity active = new(scope, Guid.NewGuid(), "active", 102, capacity.Resources);
+        await fixture.Journal.WriteAsync(new(gone, RunnerLifecycleStage.Gone, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(active, RunnerLifecycleStage.Busy, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Handler.HandleAsync(null, token);
+
+        foreach (RunnerIdentity identity in new[] { gone, active })
+        {
+            var adopted = capacity.Coordinator.AdoptInventory(new(identity, capacity.Resources, CapacityOccupancyState.Busy));
+            capacity.DemandRegistry.StoreCapacityLease(new(adopted.Handle!, adopted.Revision));
+        }
+
+        await fixture.Handler.HandleAsync(null, token);
+        Assert.Null(capacity.DemandRegistry.GetCapacityLease(gone.OperationId));
+        Assert.NotNull(capacity.DemandRegistry.GetCapacityLease(active.OperationId));
+        Assert.Equal(1, capacity.Coordinator.CaptureSnapshot().Usage.RunnerCount);
+        Assert.Equal(0, fixture.Provider.CreateCount);
+    }
+
     [Fact]
     public async Task HandleAsync_NullStatisticsRetainsLatestAssignedCount()
     {
@@ -1022,22 +1086,22 @@ public sealed class ScaleSetMessageHandlerTests
         ScalingPolicy policy,
         int minimumRunners,
         int maximumRunners) => new()
-    {
-        Key = scope.ScaleSetKey,
-        Scaling = new ScalingOptions
         {
-            Policy = policy,
-            MinRunners = minimumRunners,
-            MaxRunners = maximumRunners,
-        },
-        RunnerProfile = new RunnerProfileOptions
-        {
-            Image = "example/runner:1",
-            Architecture = RunnerArchitecture.X64,
-            Cpu = 1,
-            Memory = 512,
-        },
-    };
+            Key = scope.ScaleSetKey,
+            Scaling = new ScalingOptions
+            {
+                Policy = policy,
+                MinRunners = minimumRunners,
+                MaxRunners = maximumRunners,
+            },
+            RunnerProfile = new RunnerProfileOptions
+            {
+                Image = "example/runner:1",
+                Architecture = RunnerArchitecture.X64,
+                Cpu = 1,
+                Memory = 512,
+            },
+        };
 
     private sealed class Fixture : IAsyncDisposable
     {

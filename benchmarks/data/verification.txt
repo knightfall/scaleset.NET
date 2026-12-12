@@ -1,0 +1,21 @@
+[main/verify]
+Runtime 10.0.15, Microsoft.Data.Sqlite 10.0.12
+SQLite 3.53.3, migrated schema 2
+Journal matched 80 full reads across 455 committed revisions
+Configuration matched 1656 framework child-key queries and a live environment reload
+Capacity transcript 1800 plans SHA256 A3834D481AFC9FA5FF8D405A3A41F296CB7CBD917DFB68987F851FB669274832
+[optimized/verify]
+Runtime 10.0.15, Microsoft.Data.Sqlite 10.0.12
+SQLite 3.53.3, migrated schema 2
+SEARCH operations USING INDEX sqlite_autoindex_operations_2 (runner_name=?)
+Journal matched 80 full reads across 455 committed revisions
+Configuration matched 1656 framework child-key queries and a live environment reload
+Capacity transcript 1800 plans SHA256 A3834D481AFC9FA5FF8D405A3A41F296CB7CBD917DFB68987F851FB669274832
+[main/reader]
+Response bytes and truncation matched at 32 MiB minus one, exactly 32 MiB and 32 MiB plus one
+256 fragmented reads in groups of 16 matched the original bytes, bounds and truncation
+[optimized/reader]
+Response bytes and truncation matched at 32 MiB minus one, exactly 32 MiB and 32 MiB plus one
+256 fragmented reads in groups of 16 matched the original bytes, bounds and truncation
+[parser]
+Public parser matched 2080 comparisons including 1908 valid results and 172 exceptions

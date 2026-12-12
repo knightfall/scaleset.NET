@@ -12,6 +12,7 @@ public sealed partial class ScaleSetClient : IDisposable
     private readonly SocketsHttpHandler? _ownedHandler;
     private readonly ScaleSetCredentials _credentials;
     private readonly ScaleSetClientOptions _options;
+    private readonly ScaleSetRetryOptions _baseRetryOptions;
     private readonly ILogger<ScaleSetClient>? _logger;
     private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _adminRefreshGate = new(1, 1);
@@ -43,6 +44,14 @@ public sealed partial class ScaleSetClient : IDisposable
 
         _options = options ?? new ScaleSetClientOptions();
         _options.Validate();
+        _baseRetryOptions = _options.Retry ?? new ScaleSetRetryOptions
+        {
+            MaxRetries = _options.MaxReadOnlyRetries,
+            WaitMin = _options.RetryBaseDelay,
+            WaitMax = _options.RetryMaxDelay,
+            RetryAllReplayableRequests = false,
+            MaxRetryAfterDelay = ScaleSetClientOptions.MaximumRetryDelay,
+        };
         _credentials = credentials;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;

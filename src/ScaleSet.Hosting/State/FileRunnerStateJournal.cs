@@ -11,8 +11,10 @@ namespace ScaleSet.Hosting.State;
 /// <summary>
 /// Indexed, transactional runner operation journal with one exclusive owner per state directory.
 /// </summary>
-public sealed class FileRunnerStateJournal : IRunnerStateJournal
+public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerLookup
 {
+    private const string SelectById = "SELECT payload FROM operations WHERE operation_id = $key";
+    private const string SelectActiveByName = "SELECT payload FROM operations WHERE runner_name = $key AND active = 1";
     private const int LegacySchemaVersion = 1;
     private const int DatabaseSchemaVersion = 2;
     private const int SqliteLockSliceSeconds = 1;
@@ -30,6 +32,10 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _lifecycleLock = new();
     private readonly TaskCompletionSource _operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Guarded by the journal gate. Terminal history is never cached.</summary>
+    private ActiveRunnerSnapshot? _activeSnapshot;
+    private readonly Dictionary<Guid, RunnerOperationState> _committedUpdates = [];
+    private long _snapshotDataVersion;
     private Task? _disposeTask;
     /// <summary>Includes operations admitted but still waiting for the journal gate.</summary>
     private int _activeOperations;
@@ -133,24 +139,59 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
     }
 
     public Task<ImmutableArray<RunnerOperationState>> ReadAllAsync(CancellationToken cancellationToken = default) =>
-        ReadOperationsAsync(activeOnly: false, cancellationToken);
+        ReadAsync(() => ReadOperations(activeOnly: false, cancellationToken), cancellationToken);
 
     public Task<ImmutableArray<RunnerOperationState>> ReadActiveAsync(CancellationToken cancellationToken = default) =>
-        ReadOperationsAsync(activeOnly: true, cancellationToken);
+        ReadAsync(() => ReadActiveSnapshot(cancellationToken).Operations, cancellationToken);
 
-    private async Task<ImmutableArray<RunnerOperationState>> ReadOperationsAsync(bool activeOnly, CancellationToken cancellationToken)
+    Task<ActiveRunnerSnapshot> IActiveRunnerLookup.ReadActiveSnapshotAsync(CancellationToken cancellationToken) =>
+        ReadAsync(() => ReadActiveSnapshot(cancellationToken), cancellationToken);
+
+    private async Task<T> ReadAsync<T>(Func<T> read, CancellationToken cancellationToken)
     {
         await EnterOperationAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ImmutableArray<RunnerOperationState> results = default;
-            await RetryOnLockAsync(() => results = ReadOperations(activeOnly, cancellationToken), cancellationToken).ConfigureAwait(false);
-            return results;
+            T result = default!;
+            await RetryOnLockAsync(() => result = read(), cancellationToken).ConfigureAwait(false);
+            return result;
         }
         finally
         {
             ExitOperation();
         }
+    }
+
+    private ActiveRunnerSnapshot ReadActiveSnapshot(CancellationToken cancellationToken)
+    {
+        // SQLite changes data_version only for commits from other connections.
+        // Read it before the rows so a racing commit can only cause an extra refresh.
+        using var check = _database.CreateCommand();
+        check.CommandText = "PRAGMA data_version";
+        long version = (long)check.ExecuteScalar()!;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_activeSnapshot is null || version != _snapshotDataVersion)
+        {
+            _activeSnapshot = new ActiveRunnerSnapshot(ReadOperations(activeOnly: true, cancellationToken));
+            _snapshotDataVersion = version;
+        }
+        else if (_committedUpdates.Count != 0)
+        {
+            // In-place revisions preserve SQLite row order. Apply the latest
+            // committed value for each changed runner in one pass per batch.
+            var operations = _activeSnapshot.Operations;
+            var updated = ImmutableArray.CreateBuilder<RunnerOperationState>(operations.Length);
+            foreach (var operation in operations)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                updated.Add(_committedUpdates.GetValueOrDefault(operation.Identity.OperationId, operation));
+            }
+
+            _activeSnapshot = new ActiveRunnerSnapshot(updated.MoveToImmutable());
+        }
+
+        _committedUpdates.Clear();
+        return _activeSnapshot;
     }
 
     private ImmutableArray<RunnerOperationState> ReadOperations(bool activeOnly, CancellationToken cancellationToken)
@@ -170,24 +211,18 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
         return results.ToImmutable();
     }
 
-    public async Task<RunnerOperationState?> FindAsync(Guid operationId, CancellationToken cancellationToken = default)
+    Task<RunnerOperationState?> IActiveRunnerLookup.FindActiveByNameAsync(string runnerName, CancellationToken cancellationToken) =>
+        ReadAsync(() => FindOperation(SelectActiveByName, runnerName), cancellationToken);
+
+    public Task<RunnerOperationState?> FindAsync(Guid operationId, CancellationToken cancellationToken = default)
     {
         if (operationId == Guid.Empty)
         {
-            throw new ArgumentException("The operation ID must not be empty.", nameof(operationId));
+            return Task.FromException<RunnerOperationState?>(
+                new ArgumentException("The operation ID must not be empty.", nameof(operationId)));
         }
 
-        await EnterOperationAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            RunnerOperationState? result = null;
-            await RetryOnLockAsync(() => result = FindOperation(operationId), cancellationToken).ConfigureAwait(false);
-            return result;
-        }
-        finally
-        {
-            ExitOperation();
-        }
+        return ReadAsync(() => FindOperation(SelectById, operationId.ToString("D")), cancellationToken);
     }
 
     public async Task WriteAsync(
@@ -225,7 +260,7 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
     private void WriteCheckedOperation(RunnerOperationState state, long expectedRevision, CancellationToken cancellationToken)
     {
         using SqliteTransaction transaction = _database.BeginTransaction();
-        RunnerOperationState? current = FindOperation(state.Identity.OperationId, transaction);
+        RunnerOperationState? current = FindOperation(SelectById, state.Identity.OperationId.ToString("D"), transaction);
         long? currentRevision = current?.Revision;
         if (currentRevision != (expectedRevision < 0 ? null : expectedRevision))
         {
@@ -264,7 +299,20 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        // An uncertain commit or changed membership requires a fresh query.
+        var previous = _activeSnapshot;
+        _activeSnapshot = null;
         transaction.Commit();
+        if (previous is not null && !IRunnerStateJournal.IsTerminal(state)
+            && previous.OperationIds.Contains(state.Identity.OperationId))
+        {
+            _committedUpdates[state.Identity.OperationId] = state;
+            _activeSnapshot = previous;
+        }
+        else
+        {
+            _committedUpdates.Clear();
+        }
     }
 
     private static async Task RetryOnLockAsync(Action operation, CancellationToken cancellationToken)
@@ -356,6 +404,8 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
     private async Task DisposeCoreAsync()
     {
         await _operationsDrained.Task.ConfigureAwait(false);
+        _activeSnapshot = null;
+        _committedUpdates.Clear();
         try
         {
             _database.Dispose();
@@ -454,12 +504,12 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal
         }
     }
 
-    private RunnerOperationState? FindOperation(Guid operationId, SqliteTransaction? transaction = null)
+    private RunnerOperationState? FindOperation(string query, string key, SqliteTransaction? transaction = null)
     {
         using var command = _database.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "SELECT payload FROM operations WHERE operation_id = $id";
-        command.Parameters.AddWithValue("$id", operationId.ToString("D"));
+        command.CommandText = query;
+        command.Parameters.AddWithValue("$key", key);
         return command.ExecuteScalar() is string payload ? DecodeOperation(payload) : null;
     }
 

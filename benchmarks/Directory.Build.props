@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <ScaleSetRoot Condition="'$(ScaleSetRoot)' == ''">$(MSBuildThisFileDirectory)..</ScaleSetRoot>
+  </PropertyGroup>
+</Project>

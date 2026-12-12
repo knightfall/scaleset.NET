@@ -128,6 +128,35 @@ public sealed class MessageSessionClientTests
     }
 
     [Fact]
+    public async Task PollAndAcknowledgeUseTheRefreshedQueueAddressAndTokenTogether()
+    {
+        const string newUrl = "https://queue-fixture.actions.githubusercontent.com/new?%6CastMessageId=3&opaque=a%2Fb&lastMessageId=4";
+        using ClientFixture fixture = new((request, _) =>
+        {
+            if (IsRefresh(request))
+            {
+                return Task.FromResult(JsonResponse(HttpStatusCode.OK, SessionJson(RefreshedQueueToken, newUrl)));
+            }
+
+            if (IsQueueRequest(request, HttpMethod.Get) && request.Authorization == "Bearer " + QueueToken)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            return Task.FromResult(DefaultSessionResponse(request));
+        });
+        var token = TestContext.Current.CancellationToken;
+        var session = await fixture.Client.CreateMessageSessionAsync(LargeScaleSetId, "runner-host", token);
+        _ = await session.GetMessageAsync(9, 1, token);
+        _ = await session.GetMessageAsync(10, 1, token);
+        await session.DeleteMessageAsync(11, token);
+
+        var requests = fixture.Handler.Requests.Where(request => request.Authorization == "Bearer " + RefreshedQueueToken);
+        Assert.Equal(["/new?opaque=a%2Fb&lastMessageId=9", "/new?opaque=a%2Fb&lastMessageId=10",
+            "/new/11?lastMessageId=3&opaque=a%2Fb&lastMessageId=4"], requests.Select(request => request.Uri.PathAndQuery));
+    }
+
+    [Fact]
     public async Task GetMessageAsync_MapsAcceptedToEmptyAndDoesNotAddZeroCursor()
     {
         using ClientFixture fixture = new((request, _) =>
@@ -836,6 +865,56 @@ public sealed class MessageSessionClientTests
         Assert.Equal(2, Volatile.Read(ref closes));
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => session.DeleteMessageAsync(1, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task RetriedCloseAfterCancellationStillWaitsForAllActivePolls()
+    {
+        var token = TestContext.Current.CancellationToken;
+        TaskCompletionSource firstStarted = NewSignal();
+        TaskCompletionSource secondStarted = NewSignal();
+        TaskCompletionSource finishFirst = NewSignal();
+        TaskCompletionSource finishSecond = NewSignal();
+        using ClientFixture fixture = new(async (request, cancellationToken) =>
+        {
+            if (IsCreateSession(request))
+            {
+                return JsonResponse(HttpStatusCode.OK, SessionJson(QueueToken));
+            }
+
+            if (IsQueueRequest(request, HttpMethod.Get))
+            {
+                bool first = firstStarted.TrySetResult();
+                if (!first)
+                {
+                    secondStarted.TrySetResult();
+                }
+
+                await (first ? finishFirst : finishSecond).Task.WaitAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.Accepted);
+            }
+
+            return IsClose(request) ? new HttpResponseMessage(HttpStatusCode.NoContent) : NotFoundResponse();
+        });
+        var session = await fixture.Client.CreateMessageSessionAsync(LargeScaleSetId, "runner-host", token);
+        var firstPoll = session.GetMessageAsync(0, 10, token);
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task close = session.CloseAsync(cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => close);
+
+        var secondPoll = session.GetMessageAsync(0, 10, token);
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+        Task retry = session.CloseAsync(token);
+        finishFirst.SetResult();
+        await firstPoll;
+        Assert.False(retry.IsCompleted);
+        Assert.DoesNotContain(fixture.Handler.Requests, IsClose);
+        finishSecond.SetResult();
+        await secondPoll;
+        await retry.WaitAsync(TimeSpan.FromSeconds(10), token);
+        Assert.Single(fixture.Handler.Requests, IsClose);
     }
 
     [Fact]
