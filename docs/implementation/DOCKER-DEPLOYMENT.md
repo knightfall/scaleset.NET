@@ -50,9 +50,17 @@ docker compose --env-file examples/docker-compose/.env -f examples/docker-compos
 docker compose --env-file examples/docker-compose/.env -f examples/docker-compose/compose.yaml up -d
 ```
 
-The compose file binds health port 8080 to loopback on the host. `/health/live`
-reports whether the worker is running, including during drain. `/health/ready`
-returns 503 until scale-set identity and runner inventory reconciliation finish.
+Compose binds health port 8080 to loopback on the host.
+
+- `/health/live` stays live during normal drain. A worker failure returns
+  HTTP 503 even while other workers are stopping.
+- `/health/ready` returns HTTP 200 after all scale sets finish initial
+  reconciliation. It returns HTTP 503 during startup, shutdown, or failure.
+- `/health/listeners` returns HTTP 200 when the controller is ready and every
+  current listener has successfully polled GitHub. An empty poll counts.
+  During recovery it returns HTTP 503 and retains the last successful poll
+  time for each affected scale set.
+
 Set `SCALESET__Health__ListenUrl` to change the container listener URL and
 `HEALTH_PORT` to change the host-side port. Expose readiness only to the
 orchestrator and networks that need it. The listener uses HTTP; terminate TLS
@@ -60,7 +68,8 @@ at a trusted reverse proxy when remote health access is required.
 
 ## Run the first job
 
-1. Wait for `curl -fsS http://127.0.0.1:8080/health/ready` to return `ready`.
+1. Wait for `curl -fsS http://127.0.0.1:8080/health/listeners` to return
+   JSON with `"status":"connected"`.
 2. Copy [the smoke workflow](../../examples/docker-compose/runner-smoke.yml) as
    `.github/workflows/runner-smoke.yml` in the target repository's default
    branch. If you changed the scale-set name, set `runs-on` to its label.
