@@ -35,13 +35,13 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
         _runtimeFactory = runtimeFactory;
         _logger = logger;
         _healthState = healthState ?? new AutoscalerHealthState();
+        _healthState.InitializeListeners(_options.ScaleSets.Select(static scaleSet => scaleSet.Key!));
     }
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _healthState.MarkNotReady();
-        _healthState.InitializeListeners(_options.ScaleSets.Select(static scaleSet => scaleSet.Key!));
         try
         {
             foreach (ScaleSetOptions scaleSet in _options.ScaleSets)
@@ -213,7 +213,7 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
         }
     }
 
-    private static async Task RunWorkerAsync(IScaleSetRuntime runtime, CancellationTokenSource workersCancellation)
+    private async Task RunWorkerAsync(IScaleSetRuntime runtime, CancellationTokenSource workersCancellation)
     {
         try
         {
@@ -229,6 +229,8 @@ public sealed partial class ScaleSetAutoscalerService : BackgroundService
         }
         catch
         {
+            // The other workers may take time to settle after cancellation.
+            _healthState.MarkFailed();
             workersCancellation.Cancel();
             throw;
         }

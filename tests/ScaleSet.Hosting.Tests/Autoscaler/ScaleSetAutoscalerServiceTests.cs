@@ -79,6 +79,7 @@ public sealed class ScaleSetAutoscalerServiceTests
             factory, NullLogger<ScaleSetAutoscalerService>.Instance, health);
         var token = TestContext.Current.CancellationToken;
 
+        Assert.Equal(keys, health.GetListenerHealth().Select(static listener => listener.ScaleSetKey));
         await service.StartAsync(token);
         await factory.AllRuntimesCreated.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
         await Task.WhenAll(factory.Runtimes.Select(runtime => runtime.RunStarted.Task)).WaitAsync(TimeSpan.FromSeconds(5), token);
@@ -87,6 +88,43 @@ public sealed class ScaleSetAutoscalerServiceTests
             custom => Assert.Equal(new ScaleSetListenerHealth("custom", true, DateTimeOffset.UnixEpoch), custom),
             legacy => Assert.Equal(new ScaleSetListenerHealth("legacy", false, null), legacy));
         await service.StopAsync(token);
+    }
+
+    [Fact]
+    public async Task WorkerFailureMarksHostUnhealthyBeforeOtherWorkersFinishStopping()
+    {
+        string[] keys = ["failing", "slow"];
+        ConcurrentQueue<string> timeline = new();
+        AutoscalerOptions options = CreateOptions(keys);
+        AutoscalerHealthState health = new();
+        TaskCompletionSource failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeRuntime slow = new("slow", timeline) { Run = release.Task };
+        FakeRuntimeFactory factory = new(keys, timeline, key =>
+            key == "slow" ? slow : new FakeRuntime(key, timeline) { Run = failure.Task });
+        using ScaleSetAutoscalerService service = new(options, new HostCapacityCoordinator(options.HostCapacity, options.ScaleSets),
+            factory, NullLogger<ScaleSetAutoscalerService>.Instance, health);
+        var token = TestContext.Current.CancellationToken;
+        await service.StartAsync(token);
+        try
+        {
+            await slow.RunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await using var registration = slow.WorkerToken.Register(() => stopping.TrySetResult());
+            Assert.True(health.IsReady);
+            failure.SetException(new InvalidOperationException("Listener failed."));
+            await stopping.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.False(health.IsLive);
+            Assert.False(health.IsReady);
+        }
+        finally
+        {
+            release.TrySetResult();
+            failure.TrySetCanceled(token);
+            await service.StopAsync(token);
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteTask!);
     }
 
     [Fact]
@@ -186,6 +224,8 @@ public sealed class ScaleSetAutoscalerServiceTests
 
         public bool PauseDrain { get; set; }
 
+        public Task? Run { get; init; }
+
         public CancellationToken WorkerToken { get; private set; }
 
         public int StopCount => Volatile.Read(ref _stopCount);
@@ -206,7 +246,7 @@ public sealed class ScaleSetAutoscalerServiceTests
             WorkerToken = cancellationToken;
             timeline.Enqueue($"run:{ScaleSetKey}");
             RunStarted.TrySetResult();
-            return Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return Run ?? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         }
 
         public Task StopAsync(CancellationToken cancellationToken)
