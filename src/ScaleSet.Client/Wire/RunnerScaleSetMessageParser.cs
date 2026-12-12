@@ -26,17 +26,16 @@ public static class RunnerScaleSetMessageParser
     /// <returns>The parsed queue message and recognized job messages.</returns>
     /// <exception cref="JsonException">The response or a known message is malformed.</exception>
     /// <exception cref="NotSupportedException">The outer message type is unsupported.</exception>
-    public static RunnerScaleSetMessage Parse(ReadOnlySpan<byte> responseJson)
+    public static RunnerScaleSetMessage Parse(ReadOnlySpan<byte> responseJson) => ParseOwned(responseJson.ToArray());
+
+    internal static RunnerScaleSetMessage ParseOwned(ReadOnlyMemory<byte> responseJson)
     {
-        if (responseJson.Length >= 3 &&
-            responseJson[0] == 0xEF &&
-            responseJson[1] == 0xBB &&
-            responseJson[2] == 0xBF)
+        if (responseJson.Span.StartsWith("\uFEFF"u8))
         {
             responseJson = responseJson[3..];
         }
 
-        using var document = JsonDocument.Parse(responseJson.ToArray());
+        using var document = JsonDocument.Parse(responseJson);
         return ParseEnvelope(document.RootElement);
     }
 

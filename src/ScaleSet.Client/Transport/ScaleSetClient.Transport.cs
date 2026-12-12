@@ -485,7 +485,9 @@ public sealed partial class ScaleSetClient
                         return default;
                     }
 
-                    var bodyRead = await ReadBodyAsync(response, MaximumSuccessBodyBytes).ConfigureAwait(false);
+                    var bodyRead = response.StatusCode == HttpStatusCode.NoContent && expectedStatus == (int)HttpStatusCode.NoContent
+                        ? ScaleSetClientDiagnostics.ResponseBodyReadResult.Empty
+                        : await ReadBodyAsync(response, MaximumSuccessBodyBytes).ConfigureAwait(false);
 
                     if (bodyRead.Failure == ScaleSetClientDiagnostics.ResponseBodyReadFailure.MaxElapsed)
                     {
@@ -1357,7 +1359,7 @@ public sealed partial class ScaleSetClient
             ScaleSetClientDiagnostics.ResponseBodyReadFailure.ReadError => "ScaleSet error response body could not be read.",
             _ => null,
         };
-        ReadOnlySpan<byte> previewBytes = bodyRead.IsIncomplete ? [] : bodyRead.RawBytes;
+        byte[] previewBytes = bodyRead.IsIncomplete ? [] : bodyRead.RawBytes;
         return CreateResponseException(
             response,
             method,
@@ -1374,7 +1376,7 @@ public sealed partial class ScaleSetClient
         HttpResponseMessage response,
         HttpMethod method,
         string safeUri,
-        ReadOnlySpan<byte> body,
+        byte[] body,
         bool truncated,
         bool queueTokenOnUnauthorized,
         IReadOnlyCollection<string> knownSecrets,
@@ -1415,7 +1417,7 @@ public sealed partial class ScaleSetClient
         IReadOnlyCollection<string> knownSecrets,
         ScaleSetResponseSnapshot snapshot)
     {
-        ReadOnlySpan<byte> previewBytes = bodyRead.IsIncomplete ? [] : bodyRead.RawBytes;
+        byte[] previewBytes = bodyRead.IsIncomplete ? [] : bodyRead.RawBytes;
         ScaleSetDomainError? domainError = ScaleSetClientDiagnostics.ParseDomainError(previewBytes);
         string activityId = ScaleSetClientDiagnostics.CorrelationHeader(response, "ActivityId", knownSecrets);
         string githubRequestId = ScaleSetClientDiagnostics.CorrelationHeader(response, "X-GitHub-Request-Id", knownSecrets);

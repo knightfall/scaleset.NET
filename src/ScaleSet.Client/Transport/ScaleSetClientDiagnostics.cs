@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
@@ -124,11 +125,14 @@ internal static partial class ScaleSetClientDiagnostics
     {
         if (response.Content is null)
         {
-            return new ResponseBodyReadResult([], false, false, ResponseBodyReadFailure.None);
+            return ResponseBodyReadResult.Empty;
         }
 
-        await using MemoryStream memory = new();
-        byte[] buffer = new byte[8192];
+        // Bound the initial allocation independently of the server's length hint.
+        // The stream still determines the actual length, including the over-limit probe.
+        int hintedLength = (int)Math.Clamp(response.Content.Headers.ContentLength.GetValueOrDefault(), 0, maxBytes);
+        await using MemoryStream memory = new(Math.Min(hintedLength, MaximumErrorBodyBytes));
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
         bool truncated = false;
         int totalRead = 0;
 
@@ -164,11 +168,22 @@ internal static partial class ScaleSetClientDiagnostics
                     break;
                 }
 
+                // On the last growth of a large response, use the hint only if
+                // it fits within the usual doubling budget and covers this read.
+                int nextLength = totalRead + read;
+                if (nextLength > memory.Capacity && nextLength <= hintedLength && hintedLength <= 2L * memory.Capacity)
+                {
+                    memory.Capacity = hintedLength;
+                }
+
                 memory.Write(buffer, 0, read);
                 totalRead += read;
             }
 
-            return new ResponseBodyReadResult(memory.ToArray(), truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
+            // Only the scratch buffer is pooled. Decoders and error snapshots can
+            // retain the exact-sized array after the response has been disposed.
+            byte[] owned = memory.Length == memory.Capacity ? memory.GetBuffer() : memory.ToArray();
+            return new ResponseBodyReadResult(owned, truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
         {
@@ -189,6 +204,10 @@ internal static partial class ScaleSetClientDiagnostics
         catch (Exception exception) when (exception is HttpRequestException or IOException)
         {
             return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.ReadError);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
     }
 
@@ -362,7 +381,9 @@ internal static partial class ScaleSetClientDiagnostics
         bool truncated,
         IReadOnlyCollection<string>? knownSecrets = null)
     {
-        if (body.IsEmpty && !truncated)
+        // A malformed 2xx response can be much larger than a captured HTTP error.
+        // Omit its preview rather than redacting an incomplete JSON fragment.
+        if ((body.IsEmpty && !truncated) || body.Length > MaximumErrorBodyBytes)
         {
             return null;
         }
@@ -404,7 +425,7 @@ internal static partial class ScaleSetClientDiagnostics
         return sanitized;
     }
 
-    internal static ScaleSetDomainError? ParseDomainError(ReadOnlySpan<byte> body)
+    internal static ScaleSetDomainError? ParseDomainError(ReadOnlyMemory<byte> body)
     {
         if (body.IsEmpty)
         {
@@ -413,7 +434,7 @@ internal static partial class ScaleSetClientDiagnostics
 
         try
         {
-            using var document = JsonDocument.Parse(body.ToArray());
+            using var document = JsonDocument.Parse(body);
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
                 !document.RootElement.TryGetProperty("typeName", out var typeName) ||
                 typeName.ValueKind != JsonValueKind.String)
@@ -604,7 +625,10 @@ internal static partial class ScaleSetClientDiagnostics
         byte[] RawBytes,
         bool Truncated,
         bool IsIncomplete,
-        ResponseBodyReadFailure Failure);
+        ResponseBodyReadFailure Failure)
+    {
+        internal static ResponseBodyReadResult Empty => new([], false, false, ResponseBodyReadFailure.None);
+    }
 
     internal sealed record RateLimitClassification(
         ScaleSetRateLimitKind Kind,
