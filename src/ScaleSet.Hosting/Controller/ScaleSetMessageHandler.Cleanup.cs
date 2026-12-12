@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using ScaleSet.Hosting.Capacity;
 using ScaleSet.Hosting.State;
 
@@ -16,16 +17,16 @@ public sealed partial class ScaleSetMessageHandler
         }
 
         HashSet<Guid> activeIds = active.Select(static operation => operation.Identity.OperationId).ToHashSet();
-        var operations = active.ToBuilder();
+        ImmutableArray<RunnerOperationState>.Builder? operations = null;
         foreach (Guid id in trackedIds)
         {
             if (!activeIds.Contains(id) && await journal.FindAsync(id, cancellationToken).ConfigureAwait(false) is { } operation)
             {
-                operations.Add(operation);
+                (operations ??= active.ToBuilder()).Add(operation);
             }
         }
 
-        return operations.ToImmutable();
+        return operations?.ToImmutable() ?? active;
     }
 
     private async Task ReconcileCompletedOperationsAsync(CancellationToken cancellationToken)

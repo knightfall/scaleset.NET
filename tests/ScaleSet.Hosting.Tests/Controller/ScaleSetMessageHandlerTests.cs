@@ -836,6 +836,43 @@ public sealed class ScaleSetMessageHandlerTests
         Assert.Equal(2, fixture.Provider.CreateCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandleAsync_ResolvesOnlyExactActiveIdentitiesAcrossAJobBatch(bool useFileLookup)
+    {
+        using TemporaryStateDirectory directory = new();
+        var scope = CreateScope();
+        var token = TestContext.Current.CancellationToken;
+        var logger = new AdmissionTestLogger();
+        await using Fixture fixture = await Fixture.CreateAsync(directory.Path, scope, logger: logger,
+            afterActiveRead: useFileLookup ? null : static () => { });
+        RunnerIdentity first = new(scope, Guid.NewGuid(), "Runner", 101);
+        RunnerIdentity second = new(scope, Guid.NewGuid(), "runner", 102);
+        RunnerIdentity gone = new(scope, Guid.NewGuid(), "gone", 103);
+        await fixture.Journal.WriteAsync(new(first, RunnerLifecycleStage.Starting, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(second, RunnerLifecycleStage.Starting, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Journal.WriteAsync(new(gone, RunnerLifecycleStage.Gone, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await fixture.Handler.HandleAsync(new RunnerScaleSetMessage
+        {
+            JobStartedMessages =
+            [
+                new() { RunnerRequestId = 1, RunnerId = 101, RunnerName = "runner" },
+                new() { RunnerRequestId = 2, RunnerId = 102, RunnerName = "unknown" },
+                new() { RunnerRequestId = 3, RunnerId = 103, RunnerName = "gone" },
+                new() { RunnerRequestId = 4, RunnerId = 101, RunnerName = "Runner" },
+                new() { RunnerRequestId = 4, RunnerId = 101, RunnerName = "Runner" },
+            ],
+        }, token);
+
+        Assert.Equal([4, 4, 3], logger.Events);
+        var busy = Assert.IsType<RunnerOperationState>(await fixture.Journal.FindAsync(first.OperationId, token));
+        Assert.Equal(RunnerLifecycleStage.Busy, busy.Stage);
+        Assert.Equal(1, busy.Revision);
+        Assert.Equal(RunnerLifecycleStage.Starting, (await fixture.Journal.FindAsync(second.OperationId, token))?.Stage);
+        Assert.Equal(RunnerLifecycleStage.Gone, (await fixture.Journal.FindAsync(gone.OperationId, token))?.Stage);
+    }
+
     [Fact]
     public async Task HandleAsync_NullStatisticsRetainsLatestAssignedCount()
     {

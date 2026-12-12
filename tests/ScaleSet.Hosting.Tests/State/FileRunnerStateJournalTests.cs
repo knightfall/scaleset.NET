@@ -11,6 +11,58 @@ namespace ScaleSet.Hosting.Tests.State;
 public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task ReadActiveAsync_ReusesImmutableSnapshotUntilAWriteAndExcludesTombstones()
+    {
+        using TemporaryStateDirectory directory = new();
+        var token = TestContext.Current.CancellationToken;
+        var scope = CreateScope();
+        await using var journal = await FileRunnerStateJournal.OpenAsync(directory.Path, scope, token);
+        Assert.Empty(await journal.ReadActiveAsync(token));
+        var identity = CreateIdentity(scope);
+        var initial = new RunnerOperationState(identity, RunnerLifecycleStage.Reserved, 0, DateTimeOffset.UnixEpoch);
+        await journal.WriteAsync(initial, -1, token);
+        var snapshot = await journal.ReadActiveAsync(token);
+        Assert.Equal(initial, Assert.Single(snapshot));
+        Assert.Same(snapshot[0], Assert.Single(await journal.ReadActiveAsync(token)));
+
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => journal.ReadActiveAsync(canceled.Token));
+
+        var updated = new RunnerOperationState(identity, RunnerLifecycleStage.JitIssued, 1, DateTimeOffset.UnixEpoch);
+        await journal.WriteAsync(updated, 0, token);
+        Assert.Equal(updated, Assert.Single(await journal.ReadActiveAsync(token)));
+        Assert.Equal(initial, Assert.Single(snapshot));
+        var terminal = new RunnerOperationState(identity, RunnerLifecycleStage.Failed, 2, DateTimeOffset.UnixEpoch);
+        await journal.WriteAsync(terminal, 1, token);
+        Assert.Empty(await journal.ReadActiveAsync(token));
+        Assert.Equal(terminal, Assert.Single(await journal.ReadAllAsync(token)));
+    }
+
+    [Fact]
+    public async Task ReadActiveAsync_RefreshesAfterAnotherConnectionCommits()
+    {
+        using TemporaryStateDirectory directory = new();
+        var token = TestContext.Current.CancellationToken;
+        var scope = CreateScope();
+        await using var journal = await FileRunnerStateJournal.OpenAsync(directory.Path, scope, token);
+        var state = new RunnerOperationState(CreateIdentity(scope), RunnerLifecycleStage.Reserved, 0, DateTimeOffset.UnixEpoch);
+        await journal.WriteAsync(state, -1, token);
+        Assert.Equal(state, Assert.Single(await journal.ReadActiveAsync(token)));
+
+        await using var other = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(directory.Path, "runner-state.sqlite3"),
+            Pooling = false,
+        }.ToString());
+        await other.OpenAsync(token);
+        await using var command = other.CreateCommand();
+        command.CommandText = "UPDATE operations SET payload = 'malformed' WHERE active = 1";
+        Assert.Equal(1, await command.ExecuteNonQueryAsync(token));
+        await Assert.ThrowsAsync<InvalidDataException>(() => journal.ReadActiveAsync(token));
+    }
+
+    [Fact]
     public async Task OpenAsync_RoundTripsScopeAndOperationState()
     {
         using TemporaryStateDirectory directory = new();

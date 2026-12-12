@@ -3,6 +3,12 @@ using ScaleSet.Hosting.Providers;
 
 namespace ScaleSet.Hosting.State;
 
+/// <summary>Optional lookup for journals that enforce unique runner names within a scope.</summary>
+internal interface IActiveRunnerLookup
+{
+    Task<RunnerOperationState?> FindActiveByNameAsync(string runnerName, CancellationToken cancellationToken);
+}
+
 /// <summary>Persists non-secret runner operation state for one ownership scope.</summary>
 public interface IRunnerStateJournal : IAsyncDisposable
 {
