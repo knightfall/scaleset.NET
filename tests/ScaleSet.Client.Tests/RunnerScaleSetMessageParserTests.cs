@@ -141,6 +141,48 @@ public sealed class RunnerScaleSetMessageParserTests
         Assert.Empty(parsed.JobAvailableMessages);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ParsePreservesNestedEscapesAndUsesTheLastDiscriminator(bool utf8)
+    {
+        const string body = """
+            [
+              null, {}, {"messageType":null},
+              {"messageType":"JobAssigned","message\u0054ype":"J\u006fbStarted","runnerName":"árbol \uD83C\uDF0F","runnerId":17},
+              {"messageType":"JobAvailable","jobDisplayName":"build \"α\"\nnext","requestLabels":["测试","a\\b"]},
+              {"messageType":"Unknown","runnerId":"ignored"}
+            ]
+            """;
+        string response = CreateResponse(body);
+        RunnerScaleSetMessage parsed = utf8
+            ? RunnerScaleSetMessageParser.Parse(Encoding.UTF8.GetBytes(response))
+            : RunnerScaleSetMessageParser.Parse(response);
+
+        // Reuse similarly sized scratch space before reading the first delivery.
+        _ = RunnerScaleSetMessageParser.Parse(CreateResponse(body.Replace("árbol", "other", StringComparison.Ordinal)));
+        Assert.Empty(parsed.JobAssignedMessages);
+        Assert.Equal("árbol 🌏", Assert.Single(parsed.JobStartedMessages).RunnerName);
+        var available = Assert.Single(parsed.JobAvailableMessages);
+        Assert.Equal("build \"α\"\nnext", available.JobDisplayName);
+        Assert.Equal(["测试", @"a\b"], available.RequestLabels);
+    }
+
+    [Theory]
+    [InlineData("[1]")]
+    [InlineData("""[{"messageType":false}]""")]
+    public void ParseRejectsMalformedInnerDiscriminators(string body)
+    {
+        Assert.Throws<JsonException>(() => RunnerScaleSetMessageParser.Parse(CreateResponse(body)));
+    }
+
+    [Fact]
+    public void ParseValidatesStringEncodingBeforeIgnoringUnknownTypes()
+    {
+        const string body = """[{"messageType":"Future\uD800"}]""";
+        Assert.Throws<InvalidOperationException>(() => RunnerScaleSetMessageParser.Parse(CreateResponse(body)));
+    }
+
     private static string CreateResponse(string? body, long messageId = 1) =>
         JsonSerializer.Serialize(new
         {

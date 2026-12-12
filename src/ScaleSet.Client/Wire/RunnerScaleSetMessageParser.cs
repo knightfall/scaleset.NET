@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace ScaleSet.Client;
@@ -46,97 +48,98 @@ public static class RunnerScaleSetMessageParser
             throw new JsonException("The runner scale set response must be a JSON object.");
         }
 
-        var outerType = ReadString(root, "messageType") ?? string.Empty;
-        if (!string.Equals(outerType, "RunnerScaleSetJobMessages", StringComparison.Ordinal))
+        var outerType = ReadStringElement(root, "messageType");
+        if (outerType?.ValueEquals("RunnerScaleSetJobMessages"u8) != true)
         {
-            throw new NotSupportedException($"Unsupported runner scale set message type '{outerType}'.");
+            throw new NotSupportedException($"Unsupported runner scale set message type '{outerType?.GetString()}'.");
         }
 
         var messageId = ReadInt64(root, "messageId");
-        var body = ReadString(root, "body");
-        var statistics = ReadStatistics(root);
-
-        var jobAvailableMessages = new List<JobAvailableMessage>();
-        var jobAssignedMessages = new List<JobAssignedMessage>();
-        var jobStartedMessages = new List<JobStartedMessage>();
-        var jobCompletedMessages = new List<JobCompletedMessage>();
-
-        if (!string.IsNullOrEmpty(body))
+        if (ReadStringElement(root, "body") is not { } body || body.ValueEquals(""u8))
         {
-            using var bodyDocument = JsonDocument.Parse(body);
-            var bodyRoot = bodyDocument.RootElement;
-            if (bodyRoot.ValueKind == JsonValueKind.Array)
+            return ParseBody(default, messageId, ReadStatistics(root));
+        }
+
+        // The envelope stores JSON inside a JSON string. Decode its escapes
+        // directly to UTF-8 and keep those bytes until the inner document is disposed.
+        var reader = new Utf8JsonReader(JsonMarshal.GetRawUtf8Value(body));
+        reader.Read();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(reader.ValueSpan.Length);
+        try
+        {
+            int length = reader.CopyString(buffer);
+            var statistics = ReadStatistics(root);
+            using var document = JsonDocument.Parse(buffer.AsMemory(0, length));
+            return ParseBody(document.RootElement, messageId, statistics);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    private static RunnerScaleSetMessage ParseBody(JsonElement body, long messageId, RunnerScaleSetStatistic? statistics)
+    {
+        List<JobAvailableMessage>? available = null;
+        List<JobAssignedMessage>? assigned = null;
+        List<JobStartedMessage>? started = null;
+        List<JobCompletedMessage>? completed = null;
+
+        if (body.ValueKind == JsonValueKind.Array)
+        {
+            var context = ScaleSetJson.GeneratedContext;
+            foreach (var message in body.EnumerateArray())
             {
-                foreach (var message in bodyRoot.EnumerateArray())
+                if (ReadJobType(message) is not { } type)
                 {
-                    ParseInnerMessage(
-                        message,
-                        jobAvailableMessages,
-                        jobAssignedMessages,
-                        jobStartedMessages,
-                        jobCompletedMessages);
+                    continue;
+                }
+
+                if (type.ValueEquals(JobMessageTypes.JobAvailable))
+                {
+                    (available ??= []).Add(DeserializeKnown(message, context.JobAvailableMessage));
+                }
+                else if (type.ValueEquals(JobMessageTypes.JobAssigned))
+                {
+                    (assigned ??= []).Add(DeserializeKnown(message, context.JobAssignedMessage));
+                }
+                else if (type.ValueEquals(JobMessageTypes.JobStarted))
+                {
+                    (started ??= []).Add(DeserializeKnown(message, context.JobStartedMessage));
+                }
+                else if (type.ValueEquals(JobMessageTypes.JobCompleted))
+                {
+                    (completed ??= []).Add(DeserializeKnown(message, context.JobCompletedMessage));
+                }
+                else
+                {
+                    // Ignore future message types only after validating their string encoding.
+                    _ = type.GetString();
                 }
             }
-            else if (bodyRoot.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
-            {
-                throw new JsonException("The encoded runner scale set message body must be a JSON array or null.");
-            }
+        }
+        else if (body.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            throw new JsonException("The encoded runner scale set message body must be a JSON array or null.");
         }
 
         return new RunnerScaleSetMessage
         {
             MessageId = messageId,
             Statistics = statistics,
-            JobAvailableMessages = Array.AsReadOnly(jobAvailableMessages.ToArray()),
-            JobAssignedMessages = Array.AsReadOnly(jobAssignedMessages.ToArray()),
-            JobStartedMessages = Array.AsReadOnly(jobStartedMessages.ToArray()),
-            JobCompletedMessages = Array.AsReadOnly(jobCompletedMessages.ToArray()),
+            JobAvailableMessages = Array.AsReadOnly(available?.ToArray() ?? []),
+            JobAssignedMessages = Array.AsReadOnly(assigned?.ToArray() ?? []),
+            JobStartedMessages = Array.AsReadOnly(started?.ToArray() ?? []),
+            JobCompletedMessages = Array.AsReadOnly(completed?.ToArray() ?? []),
         };
     }
 
-    private static void ParseInnerMessage(
-        JsonElement message,
-        List<JobAvailableMessage> jobAvailableMessages,
-        List<JobAssignedMessage> jobAssignedMessages,
-        List<JobStartedMessage> jobStartedMessages,
-        List<JobCompletedMessage> jobCompletedMessages)
+    private static JsonElement? ReadJobType(JsonElement message) => message.ValueKind switch
     {
-        if (message.ValueKind == JsonValueKind.Null)
-        {
-            return;
-        }
-
-        if (message.ValueKind != JsonValueKind.Object)
-        {
-            throw new JsonException("A job message must be a JSON object.");
-        }
-
-        var messageType = ReadString(message, "messageType");
-        if (messageType is null)
-        {
-            return;
-        }
-
-        var context = ScaleSetJson.GeneratedContext;
-        switch (messageType)
-        {
-            case JobMessageTypes.JobAvailable:
-                jobAvailableMessages.Add(DeserializeKnown<JobAvailableMessage>(message, context.JobAvailableMessage));
-                break;
-            case JobMessageTypes.JobAssigned:
-                jobAssignedMessages.Add(DeserializeKnown<JobAssignedMessage>(message, context.JobAssignedMessage));
-                break;
-            case JobMessageTypes.JobStarted:
-                jobStartedMessages.Add(DeserializeKnown<JobStartedMessage>(message, context.JobStartedMessage));
-                break;
-            case JobMessageTypes.JobCompleted:
-                jobCompletedMessages.Add(DeserializeKnown<JobCompletedMessage>(message, context.JobCompletedMessage));
-                break;
-            default:
-                // The Go client deliberately ignores message types it does not know yet.
-                break;
-        }
-    }
+        JsonValueKind.Null => null,
+        JsonValueKind.Object => ReadStringElement(message, "messageType"),
+        _ => throw new JsonException("A job message must be a JSON object."),
+    };
 
     private static T DeserializeKnown<T>(
         JsonElement message,
@@ -158,7 +161,7 @@ public static class RunnerScaleSetMessageParser
             ?? throw new JsonException("The statistics value cannot be null.");
     }
 
-    private static string? ReadString(JsonElement source, string propertyName)
+    private static JsonElement? ReadStringElement(JsonElement source, string propertyName)
     {
         if (!source.TryGetProperty(propertyName, out var value) || value.ValueKind == JsonValueKind.Null)
         {
@@ -170,7 +173,7 @@ public static class RunnerScaleSetMessageParser
             throw new JsonException($"The '{propertyName}' property must be a string or null.");
         }
 
-        return value.GetString();
+        return value;
     }
 
     private static long ReadInt64(JsonElement source, string propertyName)
