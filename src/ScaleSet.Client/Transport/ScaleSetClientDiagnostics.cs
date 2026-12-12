@@ -128,62 +128,51 @@ internal static partial class ScaleSetClientDiagnostics
             return ResponseBodyReadResult.Empty;
         }
 
-        // Bound the initial allocation independently of the server's length hint.
-        // The stream still determines the actual length, including the over-limit probe.
-        int hintedLength = (int)Math.Clamp(response.Content.Headers.ContentLength.GetValueOrDefault(), 0, maxBytes);
-        await using MemoryStream memory = new(Math.Min(hintedLength, MaximumErrorBodyBytes));
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
-        bool truncated = false;
+        // Accumulate full blocks without copying earlier data as the body grows.
+        // Only the final, exact-length snapshot leaves this method.
+        const int readSize = 8192;
+        const int maximumBlockSize = 64 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(readSize);
+        List<byte[]>? fullBlocks = null;
+        int offset = 0;
         int totalRead = 0;
+        bool truncated = false;
 
         try
         {
             await using Stream stream = await response.Content.ReadAsStreamAsync(attemptLinkedToken).ConfigureAwait(false);
             while (true)
             {
-                int remainingWithProbe = maxBytes == int.MaxValue
-                    ? buffer.Length
-                    : Math.Min(buffer.Length, (maxBytes + 1) - totalRead);
-                if (remainingWithProbe <= 0)
+                // Probe one extra byte even for a missing or inaccurate Content-Length.
+                long remainingWithProbe = (long)maxBytes - totalRead + 1;
+                if (offset == buffer.Length)
                 {
-                    truncated = true;
-                    break;
+                    int nextSize = (int)Math.Min(remainingWithProbe, Math.Min(2L * buffer.Length, maximumBlockSize));
+                    var next = ArrayPool<byte>.Shared.Rent(nextSize);
+                    (fullBlocks ??= []).Add(buffer);
+                    buffer = next;
+                    offset = 0;
                 }
 
-                int read = await stream.ReadAsync(buffer.AsMemory(0, remainingWithProbe), attemptLinkedToken).ConfigureAwait(false);
+                int requested = (int)Math.Min(remainingWithProbe, Math.Min(buffer.Length - offset, readSize));
+                int read = await stream.ReadAsync(buffer.AsMemory(offset, requested), attemptLinkedToken).ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
                 }
 
-                if (maxBytes != int.MaxValue && totalRead + read > maxBytes)
+                if (read > maxBytes - totalRead)
                 {
-                    int writable = maxBytes - totalRead;
-                    if (writable > 0)
-                    {
-                        memory.Write(buffer, 0, writable);
-                    }
-
+                    totalRead = maxBytes;
                     truncated = true;
                     break;
                 }
 
-                // On the last growth of a large response, use the hint only if
-                // it fits within the usual doubling budget and covers this read.
-                int nextLength = totalRead + read;
-                if (nextLength > memory.Capacity && nextLength <= hintedLength && hintedLength <= 2L * memory.Capacity)
-                {
-                    memory.Capacity = hintedLength;
-                }
-
-                memory.Write(buffer, 0, read);
+                offset += read;
                 totalRead += read;
             }
 
-            // Only the scratch buffer is pooled. Decoders and error snapshots can
-            // retain the exact-sized array after the response has been disposed.
-            byte[] owned = memory.Length == memory.Capacity ? memory.GetBuffer() : memory.ToArray();
-            return new ResponseBodyReadResult(owned, truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
+            return new ResponseBodyReadResult(CopyBody(), truncated, IsIncomplete: false, ResponseBodyReadFailure.None);
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
         {
@@ -195,19 +184,46 @@ internal static partial class ScaleSetClientDiagnostics
         }
         catch (OperationCanceledException) when (maxElapsedToken.IsCancellationRequested)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.MaxElapsed);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.MaxElapsed);
         }
         catch (OperationCanceledException)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.AttemptTimedOut);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.AttemptTimedOut);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException)
         {
-            return new ResponseBodyReadResult(memory.ToArray(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.ReadError);
+            return new ResponseBodyReadResult(CopyBody(), Truncated: false, IsIncomplete: true, ResponseBodyReadFailure.ReadError);
         }
         finally
         {
+            if (fullBlocks is not null)
+            {
+                foreach (var block in fullBlocks)
+                {
+                    ArrayPool<byte>.Shared.Return(block, clearArray: true);
+                }
+            }
+
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+
+        byte[] CopyBody()
+        {
+            if (fullBlocks is null)
+            {
+                return buffer.AsSpan(0, totalRead).ToArray();
+            }
+
+            byte[] body = new byte[totalRead];
+            int written = 0;
+            foreach (var block in fullBlocks)
+            {
+                block.CopyTo(body, written);
+                written += block.Length;
+            }
+
+            buffer.AsSpan(0, totalRead - written).CopyTo(body.AsSpan(written));
+            return body;
         }
     }
 

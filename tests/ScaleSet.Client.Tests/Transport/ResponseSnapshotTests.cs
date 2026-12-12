@@ -28,6 +28,49 @@ public sealed class ResponseSnapshotTests
         Assert.Equal(payload[..Math.Min(limit, length)], read.RawBytes);
     }
 
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 0)]
+    [InlineData(122_880, 122_880)]
+    [InlineData(130_000, 122_880)]
+    [InlineData(173_963, 173_960)]
+    [InlineData(173_963, int.MaxValue)]
+    public async Task FragmentedBodyPreservesBlockOrderAndStopsAfterOneProbeByte(int length, int limit)
+    {
+        var token = TestContext.Current.CancellationToken;
+        byte[] payload = new byte[length];
+        new Random(741).NextBytes(payload);
+        await using var stream = new FragmentedStream(payload);
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+        var read = await ScaleSetClientDiagnostics.ReadResponseBytesAsync(response, limit, token, default, default, token);
+
+        Assert.Equal(length > limit, read.Truncated);
+        Assert.False(read.IsIncomplete);
+        Assert.Equal(length > limit ? limit + 1 : length, stream.BytesRead);
+        Assert.Equal(payload[..Math.Min(limit, length)], read.RawBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedBodyRetainsOnlyConfirmedBytesAcrossBlocks(bool timedOut)
+    {
+        var token = TestContext.Current.CancellationToken;
+        byte[] payload = new byte[143_021];
+        new Random(173).NextBytes(payload);
+        Exception failure = timedOut ? new OperationCanceledException() : new IOException();
+        await using var stream = new FragmentedStream(payload, failure);
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+        var read = await ScaleSetClientDiagnostics.ReadResponseBytesAsync(response, int.MaxValue, token, default, default, token);
+
+        Assert.True(read.IsIncomplete);
+        Assert.False(read.Truncated);
+        Assert.Equal(timedOut
+            ? ScaleSetClientDiagnostics.ResponseBodyReadFailure.AttemptTimedOut
+            : ScaleSetClientDiagnostics.ResponseBodyReadFailure.ReadError, read.Failure);
+        Assert.Equal(payload, read.RawBytes);
+    }
+
     [Fact]
     public async Task ResponseReaderDoesNotAliasTheSourceOrReusePublishedBytes()
     {
@@ -202,4 +245,26 @@ public sealed class ResponseSnapshotTests
     private static RecordingHttpMessageHandler CreateConnectedHandler(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> actionsHandler) =>
         TestResponses.CreateConnectedHandler(DateTimeOffset.UtcNow.AddMinutes(10), actionsHandler);
+
+    private sealed class FragmentedStream(byte[] payload, Exception? failure = null) : MemoryStream(payload, writable: false)
+    {
+        public override bool CanSeek => false;
+
+        internal int BytesRead { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (BytesRead == Length && failure is not null)
+            {
+                // A failed read can dirty the destination without confirming any bytes.
+                buffer.Span.Fill(0xFF);
+                throw failure;
+            }
+
+            int read = Read(buffer.Span[..Math.Min(997, buffer.Length)]);
+            BytesRead += read;
+            return ValueTask.FromResult(read);
+        }
+    }
 }
