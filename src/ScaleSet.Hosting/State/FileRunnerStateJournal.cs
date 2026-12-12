@@ -34,6 +34,7 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
     private readonly TaskCompletionSource _operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     /// <summary>Guarded by the journal gate. Terminal history is never cached.</summary>
     private ActiveRunnerSnapshot? _activeSnapshot;
+    private readonly Dictionary<Guid, RunnerOperationState> _committedUpdates = [];
     private long _snapshotDataVersion;
     private Task? _disposeTask;
     /// <summary>Includes operations admitted but still waiting for the journal gate.</summary>
@@ -174,7 +175,22 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
             _activeSnapshot = new ActiveRunnerSnapshot(ReadOperations(activeOnly: true, cancellationToken));
             _snapshotDataVersion = version;
         }
+        else if (_committedUpdates.Count != 0)
+        {
+            // In-place revisions preserve SQLite row order. Apply the latest
+            // committed value for each changed runner in one pass per batch.
+            var operations = _activeSnapshot.Operations;
+            var updated = ImmutableArray.CreateBuilder<RunnerOperationState>(operations.Length);
+            foreach (var operation in operations)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                updated.Add(_committedUpdates.GetValueOrDefault(operation.Identity.OperationId, operation));
+            }
 
+            _activeSnapshot = new ActiveRunnerSnapshot(updated.MoveToImmutable());
+        }
+
+        _committedUpdates.Clear();
         return _activeSnapshot;
     }
 
@@ -283,9 +299,20 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        // Invalidate even if commit throws and the outcome is uncertain.
-        _activeSnapshot = default;
+        // An uncertain commit or changed membership requires a fresh query.
+        var previous = _activeSnapshot;
+        _activeSnapshot = null;
         transaction.Commit();
+        if (previous is not null && !IRunnerStateJournal.IsTerminal(state)
+            && previous.OperationIds.Contains(state.Identity.OperationId))
+        {
+            _committedUpdates[state.Identity.OperationId] = state;
+            _activeSnapshot = previous;
+        }
+        else
+        {
+            _committedUpdates.Clear();
+        }
     }
 
     private static async Task RetryOnLockAsync(Action operation, CancellationToken cancellationToken)
@@ -377,7 +404,8 @@ public sealed class FileRunnerStateJournal : IRunnerStateJournal, IActiveRunnerL
     private async Task DisposeCoreAsync()
     {
         await _operationsDrained.Task.ConfigureAwait(false);
-        _activeSnapshot = default;
+        _activeSnapshot = null;
+        _committedUpdates.Clear();
         try
         {
             _database.Dispose();

@@ -40,7 +40,40 @@ public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task ReadActiveAsync_RefreshesAfterAnotherConnectionCommits()
+    public async Task ReadActiveAsync_AppliesOnlyCommittedRevisionsInRowOrderAndRefreshesAfterMembershipChanges()
+    {
+        using TemporaryStateDirectory directory = new();
+        var token = TestContext.Current.CancellationToken;
+        var scope = CreateScope();
+        await using var journal = await FileRunnerStateJournal.OpenAsync(directory.Path, scope, token);
+        var first = CreateIdentity(scope);
+        RunnerIdentity other = new(scope, Guid.NewGuid(), "runner-2");
+        await journal.WriteAsync(new(first, RunnerLifecycleStage.Starting, 0, DateTimeOffset.UnixEpoch), -1, token);
+        await journal.WriteAsync(new(other, RunnerLifecycleStage.Busy, 0, DateTimeOffset.UnixEpoch), -1, token);
+        var original = await journal.ReadActiveAsync(token);
+
+        await journal.WriteAsync(new(first, RunnerLifecycleStage.Busy, 1, DateTimeOffset.UnixEpoch), 0, token);
+        await journal.WriteAsync(new(first, RunnerLifecycleStage.Completed, 2, DateTimeOffset.UnixEpoch), 1, token);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            journal.WriteAsync(new(first, RunnerLifecycleStage.Idle, 2, DateTimeOffset.UnixEpoch), 1, token));
+        var updated = await journal.ReadActiveAsync(token);
+        Assert.Equal(RunnerLifecycleStage.Starting, original[0].Stage);
+        Assert.Same(original[1], updated[1]);
+        Assert.Equal(RunnerLifecycleStage.Completed, updated[0].Stage);
+        Assert.Equal(2, updated[0].Revision);
+        Assert.Equal<RunnerOperationState>(await journal.ReadAllAsync(token), updated);
+
+        await journal.WriteAsync(new(first, RunnerLifecycleStage.Removing, 3, DateTimeOffset.UnixEpoch), 2, token);
+        await journal.WriteAsync(new(first, RunnerLifecycleStage.Gone, 4, DateTimeOffset.UnixEpoch), 3, token);
+        Assert.Equal(other, Assert.Single(await journal.ReadActiveAsync(token)).Identity);
+        Assert.Equal(RunnerLifecycleStage.Completed, updated[0].Stage);
+        Assert.Equal(RunnerLifecycleStage.Gone, (await journal.FindAsync(first.OperationId, token))?.Stage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadActiveAsync_RefreshesAfterAnotherConnectionCommits(bool localUpdate)
     {
         using TemporaryStateDirectory directory = new();
         var token = TestContext.Current.CancellationToken;
@@ -49,6 +82,10 @@ public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
         var state = new RunnerOperationState(CreateIdentity(scope), RunnerLifecycleStage.Reserved, 0, DateTimeOffset.UnixEpoch);
         await journal.WriteAsync(state, -1, token);
         Assert.Equal(state, Assert.Single(await journal.ReadActiveAsync(token)));
+        if (localUpdate)
+        {
+            await journal.WriteAsync(new(state.Identity, RunnerLifecycleStage.JitIssued, 1, DateTimeOffset.UnixEpoch), 0, token);
+        }
 
         await using var other = new SqliteConnection(new SqliteConnectionStringBuilder
         {
@@ -410,17 +447,29 @@ public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WriteAsync_CancellationUnderNativeContentionRollsBackAndAllowsReopen(bool readerBlocksCommit)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task WriteAsync_CancellationUnderNativeContentionRollsBackAndAllowsReopen(
+        bool readerBlocksCommit, bool updateExisting)
     {
         using TemporaryStateDirectory directory = new();
         RunnerOwnershipScope scope = CreateScope();
         CancellationToken token = TestContext.Current.CancellationToken;
-        var state = new RunnerOperationState(CreateIdentity(scope), RunnerLifecycleStage.Reserved, 0, DateTimeOffset.UnixEpoch);
+        var identity = CreateIdentity(scope);
+        var initial = new RunnerOperationState(identity, RunnerLifecycleStage.Reserved, 0, DateTimeOffset.UnixEpoch);
+        var state = updateExisting
+            ? new RunnerOperationState(identity, RunnerLifecycleStage.JitIssued, 1, DateTimeOffset.UnixEpoch)
+            : initial;
         string databasePath = Path.Combine(directory.Path, "runner-state.sqlite3");
         await using (FileRunnerStateJournal journal = await FileRunnerStateJournal.OpenAsync(directory.Path, scope, token))
         {
+            if (updateExisting)
+            {
+                await journal.WriteAsync(initial, -1, token);
+            }
+
+            var before = await journal.ReadActiveAsync(token);
             await using var blocker = new SqliteConnection(new SqliteConnectionStringBuilder
             {
                 DataSource = databasePath,
@@ -434,11 +483,11 @@ public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
                 await using SqliteCommand count = blocker.CreateCommand();
                 count.Transaction = held;
                 count.CommandText = "SELECT COUNT(*) FROM operations;";
-                Assert.Equal(0L, Assert.IsType<long>(count.ExecuteScalar()));
+                Assert.Equal(before.Length, Assert.IsType<long>(count.ExecuteScalar()));
             }
 
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
-            Task write = Task.Run(() => journal.WriteAsync(state, -1, caller.Token), CancellationToken.None);
+            Task write = Task.Run(() => journal.WriteAsync(state, state.Revision - 1, caller.Token), CancellationToken.None);
             using var entered = CancellationTokenSource.CreateLinkedTokenSource(token);
             entered.CancelAfter(TimeSpan.FromSeconds(2));
             while (GetJournalGate(journal).CurrentCount != 0
@@ -458,11 +507,12 @@ public sealed class FileRunnerStateJournalTests(ITestOutputHelper output)
             Assert.True(latency < TimeSpan.FromSeconds(2), $"Cancellation exceeded the two-second hosting cleanup budget: {latency}.");
             Assert.IsAssignableFrom<OperationCanceledException>(failure);
             held.Rollback();
-            Assert.Null(await journal.FindAsync(state.Identity.OperationId, token));
+            Assert.Equal<RunnerOperationState>(before, await journal.ReadActiveAsync(token));
+            Assert.Equal(updateExisting ? initial : null, await journal.FindAsync(identity.OperationId, token));
         }
 
         await using FileRunnerStateJournal reopened = await FileRunnerStateJournal.OpenAsync(directory.Path, scope, token);
-        await reopened.WriteAsync(state, -1, token);
+        await reopened.WriteAsync(state, state.Revision - 1, token);
         Assert.Equal(state, await reopened.FindAsync(state.Identity.OperationId, token));
     }
 
