@@ -110,7 +110,7 @@ public static partial class ScaleSetTelemetryServiceCollectionExtensions
                 .MinimumLevel.Information()
                 .Enrich.FromLogContext()
                 .WriteTo.Sink(sink, restrictedToMinimumLevel: LogEventLevel.Information);
-        });
+        }, preserveStaticLogger: true);
 
         services.AddHostedService<TelemetryFlushHostedService>();
         return services;
