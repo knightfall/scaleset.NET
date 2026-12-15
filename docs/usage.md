@@ -59,8 +59,8 @@ foreach (RunnerScaleSet scaleSet in scaleSets)
 Run `dotnet run` to verify access to the group and list its scale sets. An
 empty list means the group has no scale sets. For GitHub App authentication, use
 `ScaleSetCredentials.FromGitHubApp(clientId, installationId, privateKeyPem)`.
-See the [client and listener guide](implementation/CLIENT.md) for session
-lifecycle, retry behavior, and HTTP response diagnostics.
+See the [Client package guide](../src/ScaleSet.Client/README.md) for session
+ownership and recovery.
 
 | Scope | GitHub.com example | GitHub Enterprise Cloud example |
 | --- | --- | --- |

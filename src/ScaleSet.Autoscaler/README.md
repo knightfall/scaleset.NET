@@ -20,4 +20,4 @@ listener and `503` during startup, listener recovery, or shutdown. Its JSON
 includes each local scale-set key, connectivity, and its last successful poll
 time. An empty poll confirms connectivity. Custom runtimes can report their
 status through `IScaleSetListenerHealthSource`. See the
-[configuration guide](../../docs/product/OBSERVABILITY-CONFIGURATION.md).
+[Compose environment example](../../examples/docker-compose/.env.example).
