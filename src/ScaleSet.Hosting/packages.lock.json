@@ -351,7 +351,7 @@
       "Knightfall.ScaleSet.Listener": {
         "type": "Project",
         "dependencies": {
-          "Knightfall.ScaleSet.Client": "[0.1.0-alpha.2, )",
+          "Knightfall.ScaleSet.Client": "[0.1.0-rc.1, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )"
         }
       }

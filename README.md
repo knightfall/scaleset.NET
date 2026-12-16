@@ -35,8 +35,8 @@ support is planned.
 
 ## NuGet quickstart
 
-The `0.1.0-alpha.2` prerelease targets .NET 10. Use the install commands once
-the packages are available in the registry.
+The `0.1.0-rc.1` release candidate targets .NET 10. Use the same version for
+all direct `Knightfall.ScaleSet.*` package references.
 
 | Package | Purpose |
 | --- | --- |
@@ -46,7 +46,7 @@ the packages are available in the registry.
 | [`Knightfall.ScaleSet.Providers.Docker`](src/ScaleSet.Providers.Docker/README.md) | Docker Engine runner provisioning and recovery |
 
 ```sh
-dotnet add package Knightfall.ScaleSet.Client --version 0.1.0-alpha.2
+dotnet add package Knightfall.ScaleSet.Client --version 0.1.0-rc.1
 ```
 
 Use the [authenticated client quickstart](docs/usage.md) for GitHub API access.
@@ -76,7 +76,7 @@ records the original candidate packages and integration assumptions.
 
 ## Documentation
 
-- [Alpha release notes](docs/releases/0.1.0-alpha.2.md)
+- [Release candidate notes](docs/releases/0.1.0-rc.1.md)
 - [Runtime performance and benchmarks](docs/performance.md)
 - [Publishing and provenance verification](docs/releases/PUBLISHING.md)
 - [Security policy](SECURITY.md)

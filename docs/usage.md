@@ -1,6 +1,6 @@
 # Usage
 
-The `0.1.0-alpha.2` packages target .NET 10. Use the libraries in an existing
+The `0.1.0-rc.1` packages target .NET 10. Use the libraries in an existing
 application or build the Docker controller from this repository.
 
 ## Choose a GitHub credential
@@ -20,13 +20,12 @@ and [enterprises](https://docs.github.com/en/enterprise-cloud@latest/rest/action
 
 ## Use the client library
 
-Once the prerelease is available, create a .NET 10 console project and install
-the client package from NuGet.org.
+Create a .NET 10 console project and install the client package from NuGet.org.
 
 ```sh
 dotnet new console --framework net10.0 --output scaleset-client
 cd scaleset-client
-dotnet add package Knightfall.ScaleSet.Client --version 0.1.0-alpha.2
+dotnet add package Knightfall.ScaleSet.Client --version 0.1.0-rc.1
 ```
 
 Replace `Program.cs` with the following example. Set `SCALESET_TARGET_URL` to
