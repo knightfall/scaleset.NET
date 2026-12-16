@@ -252,7 +252,7 @@ jobs:
       matrix:
         registry: [nuget, github]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.registry == 'nuget' && 30 || 15 }}
     permissions:
       actions: read
       contents: read

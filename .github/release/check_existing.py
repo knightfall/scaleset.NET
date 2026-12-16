@@ -27,19 +27,41 @@ class RegistryRedirects(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def fetch(url, authorization, limit, allow_missing=False):
+def fetch(url, authorization, limit, allow_missing=False, *, timeout=30):
     headers = {"Authorization": authorization} if authorization else {}
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.build_opener(RegistryRedirects()).open(request, timeout=30) as response:
+        with urllib.request.build_opener(RegistryRedirects()).open(request, timeout=timeout) as response:
             content = response.read(limit + 1)
             if len(content) > limit:
                 raise ValueError("Registry response exceeds the expected size")
             return content
     except urllib.error.HTTPError as error:
         if allow_missing and error.code == 404:
+            error.close()
             return None
         raise
+
+
+def package_base_address(index_url, authorization, *, timeout=30):
+    index = json.loads(fetch(index_url, authorization, 1024 * 1024, timeout=timeout))
+    base = next((resource["@id"] for resource in index["resources"]
+                 if resource["@type"] == "PackageBaseAddress/3.0.0"), "")
+    address = urllib.parse.urlsplit(base)
+    if (
+        address.scheme != "https"
+        or address.netloc != urllib.parse.urlsplit(index_url).netloc
+        or address.query
+        or address.fragment
+    ):
+        raise ValueError("Unexpected registry package-content resource")
+    return base.rstrip("/")
+
+
+def package_url(base, package_id, version):
+    name = package_id.lower()
+    version = version.lower()
+    return f"{base}/{name}/{version}/{name}.{version}.nupkg"
 
 
 def check_existing(root, policy):
@@ -49,26 +71,11 @@ def check_existing(root, policy):
     with tempfile.TemporaryDirectory() as directory:
         for name, index_url in REGISTRIES:
             authorization = "Basic " + credential if name == "GitHub" else None
-            index = json.loads(fetch(index_url, authorization, 1024 * 1024))
-            base = next(
-                resource["@id"]
-                for resource in index["resources"]
-                if resource["@type"] == "PackageBaseAddress/3.0.0"
-            )
-            address = urllib.parse.urlsplit(base)
-            if (
-                address.scheme != "https"
-                or address.netloc != urllib.parse.urlsplit(index_url).netloc
-                or address.query
-                or address.fragment
-            ):
-                raise ValueError("Unexpected registry package-content resource")
+            base = package_base_address(index_url, authorization)
             for package_id in policy["packages"]:
-                package = package_id.lower()
-                version = policy["version"].lower()
-                filename = package + "." + version + ".nupkg"
+                url = package_url(base, package_id, policy["version"])
+                filename = url.rsplit("/", 1)[1]
                 original = root / "packages" / (package_id + "." + policy["version"] + ".nupkg")
-                url = base.rstrip("/") + "/" + package + "/" + version + "/" + filename
                 content = fetch(url, authorization, original.stat().st_size + 1024 * 1024, allow_missing=True)
                 if content is None:
                     continue

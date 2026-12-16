@@ -1,5 +1,6 @@
 """Verify the consumer restore and registry validation commands."""
 
+import json
 import os
 from pathlib import Path
 import runpy
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
@@ -14,7 +16,9 @@ import zipfile
 
 RELEASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RELEASE))
-verify_published = runpy.run_path(str(RELEASE / "verify-published.py"))["verify_published"]
+module = runpy.run_path(str(RELEASE / "verify-published.py"))
+verify_published = module["verify_published"]
+wait_for_nuget = module["wait_for_nuget"]
 PACKAGE = "Knightfall.ScaleSet.Client"
 VERSION = "0.1.0-alpha.1"
 POLICY = {"packages": [PACKAGE], "version": VERSION}
@@ -79,6 +83,7 @@ class VerifyPublishedTests(unittest.TestCase):
                 return result
 
             with mock.patch.dict(os.environ, {"RUNNER_TEMP": directory, "GH_TOKEN": "fixture", CREDENTIALS: "ambient"}), \
+                 mock.patch.dict(verify_published.__globals__, wait_for_nuget=mock.Mock()) as scope, \
                  mock.patch("subprocess.run", side_effect=run), mock.patch("time.sleep") as sleep:
                 if unavailable:
                     with self.assertRaisesRegex(RuntimeError, "did not become available"):
@@ -91,6 +96,10 @@ class VerifyPublishedTests(unittest.TestCase):
                 else:
                     verify_published(registry, root, POLICY)
                     sleep.assert_called_once_with(10)
+                if registry == "nuget":
+                    scope["wait_for_nuget"].assert_called_once_with("https://api.nuget.org/v3/index.json", root, POLICY)
+                else:
+                    scope["wait_for_nuget"].assert_not_called()
                 self.assertEqual("ambient", os.environ[CREDENTIALS])
             self.assertEqual([root], list(Path(directory).iterdir()))
             return calls
@@ -111,3 +120,74 @@ class VerifyPublishedTests(unittest.TestCase):
         self.assertEqual(["--packages", "--packages", "--locked-mode"], self.verify_with_cli_fixture("candidate", changed=True))
         self.assertEqual(["--packages", "--packages", "--locked-mode", "nuget"],
                          self.verify_with_cli_fixture("nuget", invalid_signature=True))
+
+
+class NuGetAvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.now = 0
+        self.source = "https://api.nuget.org/v3/index.json"
+        self.base = "https://api.nuget.org/v3-flatcontainer"
+        self.policy = json.loads((RELEASE / "policy.json").read_text())
+        self.version = self.policy["version"]
+        self.urls = {}
+        for package in self.policy["packages"]:
+            name = package.lower()
+            self.urls[package] = f"{self.base}/{name}/{self.version}/{name}.{self.version}.nupkg"
+            write_package(self.root / "packages" / f"{package}.{self.version}.nupkg", b"candidate")
+
+    def wait(self, download):
+        def sleep(seconds):
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 15)
+            self.now += seconds
+
+        index = {"resources": [{"@type": "PackageBaseAddress/3.0.0", "@id": self.base + "/"}]}
+        with mock.patch("check_existing.fetch", return_value=json.dumps(index)) as discover, \
+             mock.patch.dict(wait_for_nuget.__globals__, fetch=download), \
+             mock.patch("time.monotonic", side_effect=lambda: self.now), \
+             mock.patch("time.sleep", side_effect=sleep), mock.patch("builtins.print"):
+            wait_for_nuget(self.source, self.root, self.policy)
+            discover.assert_called_once_with(self.source, None, 1024 * 1024, timeout=30)
+
+    def test_waits_for_last_exact_download_and_stops_immediately(self):
+        last = list(self.urls.values())[-1]
+        requests = []
+
+        def download(url, authorization, limit, *, allow_missing, timeout):
+            self.assertIsNone(authorization)
+            self.assertTrue(allow_missing)
+            requests.append(url)
+            return None if url == last and self.now < 600 else b"package"
+
+        self.wait(download)
+        self.assertEqual(600, self.now)
+        self.assertEqual([*self.urls.values(), *([last] * 40)], requests)
+
+    def test_timeout_names_only_missing_versions_and_counts_network_time(self):
+        def download(url, authorization, limit, *, allow_missing, timeout):
+            if url == self.urls[PACKAGE]:
+                return b"package"
+            self.assertLessEqual(timeout, 900 - self.now)
+            self.now += min(7, timeout)
+            return None
+
+        with self.assertRaisesRegex(RuntimeError, "15 minutes") as error:
+            self.wait(download)
+        self.assertEqual(900, self.now)
+        self.assertNotIn(PACKAGE, str(error.exception))
+        for package in self.urls:
+            if package != PACKAGE:
+                self.assertIn(f"{package} {self.version}", str(error.exception))
+
+    def test_retries_transient_errors_but_fails_on_forbidden(self):
+        def error(code):
+            return urllib.error.HTTPError(self.source, code, "fixture", {}, None)
+
+        self.wait(mock.Mock(side_effect=[error(429), error(503), TimeoutError(), *([b"ok"] * len(self.urls))]))
+        self.assertEqual(45, self.now)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.wait(mock.Mock(side_effect=error(403)))
+        self.assertEqual(45, self.now)

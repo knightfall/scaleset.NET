@@ -1,6 +1,7 @@
 """Restore and run a fresh consumer, verifying the exact release package payloads."""
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import xml.etree.ElementTree as ET
 
-from check_existing import REGISTRIES
+from check_existing import REGISTRIES, fetch, package_base_address, package_url
 from package_payload import payload
 
 
@@ -64,9 +66,52 @@ def write_consumer(consumer, source, registry, policy):
     return path
 
 
+def wait_for_nuget(source, root, policy):
+    """Wait for exact package downloads without warming the consumer cache."""
+    version = policy["version"]
+    pending = dict.fromkeys(policy["packages"])
+    deadline = time.monotonic() + 15 * 60
+    base = None
+    while pending:
+        for package_id in list(pending):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                if base is None:
+                    base = package_base_address(source, None, timeout=min(30, remaining))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                original = root / "packages" / f"{package_id}.{version}.nupkg"
+                content = fetch(package_url(base, package_id, version), None,
+                                original.stat().st_size + 1024 * 1024, allow_missing=True,
+                                timeout=min(30, remaining))
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code not in (408, 429) and error.code < 500:
+                    raise
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+                break
+            if content:
+                del pending[package_id]
+
+        if not pending:
+            return
+        missing = ", ".join(f"{name} {version}" for name in pending)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"NuGet.org packages unavailable after 15 minutes: {missing}")
+        print(f"Waiting for NuGet.org downloads: {missing}", flush=True)
+        time.sleep(min(15, remaining))
+
+
 def verify_published(registry, root, policy):
     sources = {name.lower(): url for name, url in REGISTRIES}
     source = str((root / "packages").resolve(strict=True)) if registry == "candidate" else sources[registry]
+    if registry == "nuget":
+        wait_for_nuget(source, root, policy)
     env = os.environ.copy()
     credentials = "NuGetPackageSourceCredentials_release"
     env.pop(credentials, None)
