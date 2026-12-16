@@ -42,7 +42,7 @@ class ExistingPackageCheckTests(unittest.TestCase):
         signed_bytes = self.root / "signed.nupkg"
         self.write_nupkg(signed_bytes, b"candidate-bytes", with_sig=True)
 
-        def fake_fetch(url, authorization, limit, allow_missing=False):
+        def fake_fetch(url, authorization, limit, allow_missing=False, *, timeout=30):
             if url == "https://api.nuget.org/v3/index.json":
                 return json.dumps({"resources": [{"@id": "https://api.nuget.org/v3-flatcontainer/", "@type": "PackageBaseAddress/3.0.0"}]}).encode()
             if url == "https://nuget.pkg.github.com/knightfall/index.json":
@@ -59,7 +59,7 @@ class ExistingPackageCheckTests(unittest.TestCase):
         conflict_bytes = self.root / "conflict.nupkg"
         self.write_nupkg(conflict_bytes, b"different-bytes")
 
-        def fake_fetch(url, authorization, limit, allow_missing=False):
+        def fake_fetch(url, authorization, limit, allow_missing=False, *, timeout=30):
             if url.endswith("/v3/index.json"):
                 return json.dumps({"resources": [{"@id": "https://api.nuget.org/flat/", "@type": "PackageBaseAddress/3.0.0"}]}).encode()
             if url.endswith("/knightfall/index.json"):

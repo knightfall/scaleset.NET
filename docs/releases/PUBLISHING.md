@@ -45,6 +45,18 @@ candidate. To publish, run it on `main` with `publish` enabled and approve the
    NuGet.org job also verifies repository signatures. The announcement job
    publishes the draft after both consumers pass.
 
+## NuGet.org availability
+
+The NuGet.org job polls for the exact package downloads every 15 seconds for
+up to 15 minutes. Its 30-minute job budget leaves time for a fresh restore,
+payload comparison, repository signature checks and consumer execution.
+The candidate and GitHub Packages jobs run independently of this wait.
+
+If the wait expires, the log lists the missing IDs and versions. The release
+stays in draft. Once NuGet.org finishes indexing, choose **Re-run failed jobs**
+on the original run. This reuses its candidate and retries verification and
+announcement without running the successful upload job again.
+
 ## Recover a partial publish
 
 Rerun failed jobs in the original publish run when possible. To dispatch a new
