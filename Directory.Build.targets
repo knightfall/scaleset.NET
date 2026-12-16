@@ -1,4 +1,31 @@
 <Project>
+  <Target Name="VerifyTargetFramework" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(TargetFramework)' != 'net10.0' Or '$(TargetFrameworks)' != ''"
+           Text="$(MSBuildProjectName) must target net10.0 only." />
+  </Target>
+  <Target Name="VerifyProductProjectBoundaries"
+          BeforeTargets="PrepareForBuild;IncludeTransitiveProjectReferences"
+          Condition="'$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory)))' == '$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), src, $(MSBuildProjectName)))'">
+    <!-- Inspect direct dependencies before the SDK adds transitive references. -->
+    <ItemGroup>
+      <_AllowedProject Include="ScaleSet.Client" Condition="'$(MSBuildProjectName)' == 'ScaleSet.Listener'" />
+      <_AllowedProject Include="ScaleSet.Client;ScaleSet.Listener" Condition="'$(MSBuildProjectName)' == 'ScaleSet.Hosting'" />
+      <_AllowedProject Include="ScaleSet.Hosting" Condition="$(MSBuildProjectName.StartsWith('ScaleSet.Providers.'))" />
+      <_AllowedProject Include="ScaleSet.Hosting;ScaleSet.Providers.Docker" Condition="'$(MSBuildProjectName)' == 'ScaleSet.Autoscaler'" />
+      <_AllowedProjectReference Include="@(_AllowedProject->'../%(Identity)/%(Identity).csproj')" />
+      <_UnexpectedProjectReference Include="@(ProjectReference->'%(FullPath)')"
+                                   Exclude="@(_AllowedProjectReference->'%(FullPath)')" />
+      <_CompositionPackage Include="@(PackageReference)"
+                           Condition="('$(MSBuildProjectName)' == 'ScaleSet.Client' Or '$(MSBuildProjectName)' == 'ScaleSet.Listener' Or
+                                       '$(MSBuildProjectName)' == 'ScaleSet.Hosting' Or '$(MSBuildProjectName)' == 'ScaleSet.Providers.Docker') And
+                                      $([System.Text.RegularExpressions.Regex]::IsMatch('%(PackageReference.Identity)', '(?i)^(Serilog|OpenTelemetry|AWSSDK)(\.|$)'))" />
+    </ItemGroup>
+    <Error Condition="'@(_UnexpectedProjectReference)' != ''"
+           Text="$(MSBuildProjectName) references projects outside its layer: @(_UnexpectedProjectReference)." />
+    <Error Condition="'@(_CompositionPackage)' != ''"
+           Text="$(MSBuildProjectName) references application composition packages: @(_CompositionPackage)." />
+  </Target>
+
   <PropertyGroup Condition="'$(IsPackable)' != 'false'">
     <!-- Ship existing API comments while allowing documentation coverage to grow. -->
     <NoWarn Condition="'$(GenerateDocumentationFile)' == 'true'">$(NoWarn);CS1591</NoWarn>
