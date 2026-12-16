@@ -17,6 +17,49 @@ namespace ScaleSet.Hosting.Tests.Telemetry;
 public sealed partial class OtlpTelemetryIntegrationTests
 {
     [Fact]
+    public async Task ActiveHostKeepsExportingLogsAfterAnotherHostStops()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await using var receiver = new OtlpHttpTestReceiver();
+        using var active = BuildHost("active");
+        await active.StartAsync(token);
+        try
+        {
+            using (var other = BuildHost("other"))
+            {
+                await other.StartAsync(token);
+                await other.StopAsync(token);
+            }
+
+            var logger = active.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TelemetryIsolation");
+            LogHostIsolationProbe(logger);
+            _ = await receiver.WaitForMatchingRequestAsync(
+                "/otlp/active/v1/logs",
+                static request => OtlpProtobufReader.ReadLogRecords(request.Body)
+                    .Any(static record => record.Body == "telemetry host isolation probe"),
+                TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            await active.StopAsync(token);
+        }
+
+        IHost BuildHost(string path)
+        {
+            HostApplicationBuilder builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Telemetry:Otlp:Endpoint"] = new Uri(receiver.BaseEndpoint, path).AbsoluteUri,
+                ["Telemetry:Otlp:Protocol"] = "http/protobuf",
+            });
+            var telemetry = AutoscalerTelemetryConfiguration.Bind(builder.Configuration).ForDiagnosticSmoke();
+            builder.Logging.ClearProviders();
+            builder.Services.AddScaleSetTelemetry(telemetry);
+            return builder.Build();
+        }
+    }
+
+    [Fact]
     public async Task BuildRunHost_CombinesDockerProviderValidationWithProductionTelemetry()
     {
         CancellationToken token = TestContext.Current.CancellationToken;
@@ -212,4 +255,10 @@ public sealed partial class OtlpTelemetryIntegrationTests
         Level = LogLevel.Error,
         Message = "telemetry-acceptance exception probe")]
     private static partial void LogAcceptanceException(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        EventId = 1003,
+        Level = LogLevel.Information,
+        Message = "telemetry host isolation probe")]
+    private static partial void LogHostIsolationProbe(ILogger logger);
 }
