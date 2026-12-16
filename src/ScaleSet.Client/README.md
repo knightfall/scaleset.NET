@@ -36,7 +36,7 @@ retirement before starting a replacement in that case. Retain the old
 checkpoint and reconcile pending delivery effects independently.
 
 Use the Listener package for the message loop and Hosting for provisioning
-through a runner provider. See the [authenticated quickstart](https://github.com/knightfall/scaleset.NET/blob/main/docs/usage.md)
-and [client behavior](https://github.com/knightfall/scaleset.NET/blob/main/docs/implementation/CLIENT.md).
+through a runner provider. See the
+[authenticated quickstart](https://github.com/knightfall/scaleset.NET/blob/main/docs/usage.md).
 
 Licensed under [Apache-2.0](https://github.com/knightfall/scaleset.NET/blob/main/LICENSE).

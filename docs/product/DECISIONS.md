@@ -70,9 +70,8 @@ runtime results.
 
 ## Finalization result
 
-The current product decisions are reflected in the roadmap, GitHub protocol
-contract, and operational design. Implementation status and verification
-evidence are tracked in [WORK-STATE.md](../implementation/WORK-STATE.md).
+See the [implemented features](../../README.md#current-implementation),
+[GitHub protocol contract](GITHUB-PROTOCOL.md) and [verification evidence](VERIFICATION.md).
 AWS resource and deployment details must be designed before those integrations
 are implemented.
 
@@ -96,9 +95,8 @@ actions; reaching the normal drain timeout must never trigger either.
 
 ## Confirmed observability/configuration contract (D16-D20)
 
-See [OBSERVABILITY-CONFIGURATION.md](OBSERVABILITY-CONFIGURATION.md) for the
-log pipeline, independent SDK tracing/metrics pipeline, environment schema,
-AWS source boundaries, instrumentation inventory, and acceptance tests.
+See the [runtime telemetry guide](../implementation/DOCKER-DEPLOYMENT.md#runtime-telemetry)
+and [Compose settings](../../examples/docker-compose/.env.example) for configuration.
 The executable must enable and export traces and metrics. Library consumers
 own their SDK/exporter composition. ILogger remains the public logging
 abstraction; Serilog is configured by the executable.

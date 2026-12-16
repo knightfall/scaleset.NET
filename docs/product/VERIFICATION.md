@@ -1,6 +1,12 @@
 # Verification Evidence
 
-Updated 2026-11-23 (Australia/Sydney).
+The local runs and live canaries below were documented by 23 November 2026.
+They predate the [listener health changes](https://github.com/knightfall/scaleset.NET/pull/83)
+and [runtime optimizations](../performance.md).
+
+The [alpha.2 release workflow](https://github.com/knightfall/scaleset.NET/actions/runs/46090768106)
+subsequently published the packages and verified consumption from both
+NuGet.org and GitHub Packages.
 
 The reference baseline is `actions/scaleset` `716908e507993947ada4273aecf2361c02e5836c`.
 
@@ -9,8 +15,8 @@ The reference baseline is `actions/scaleset` `716908e507993947ada4273aecf2361c02
 - Repository: [`actions/scaleset`](https://github.com/actions/scaleset).
 - Source commit used for protocol and architecture review:
   `716908e507993947ada4273aecf2361c02e5836c`.
-- Source observations and test patterns are recorded in
-  [`docs/reference/actions-scaleset`](../reference/actions-scaleset/ARCHITECTURE.md).
+- See the [GitHub protocol contract](GITHUB-PROTOCOL.md) and the
+  [archived Go source notes](https://github.com/knightfall/scaleset.NET/blob/ff2c5f907a171d0c85cd60f0508021e2d0998121/docs/reference/actions-scaleset/ARCHITECTURE.md).
 
 The saved Go race-enabled test run on macOS arm64 exited with code 1 because
 `TestServerWithSelfSignedCertificates/client_without_ca_certs` asserted an
@@ -63,9 +69,8 @@ warnings as errors.
   the runner and closed its session on `SIGTERM`.
 
 The canaries exercised repository scope with the authenticated GitHub CLI
-account credential. Live organization, enterprise, and GitHub App runs, AWS
-deployments, registry publication, and post-publish registry verification remain
-pending.
+account credential. They did not exercise organization or enterprise scope,
+GitHub App authentication or AWS deployment.
 
 ## Docker restart and drain
 
@@ -93,8 +98,7 @@ The repository-scope Compose canary used source commit
 - Docker is the implemented runner provider. ECS task and direct EC2 providers,
   AWS role-based resource management, and Lambda/ECS controller deployment
   remain planned work.
-- The source-reference guides describe the Go project; they are not a map of
-  the .NET implementation. Product implementation evidence is in
-  [`docs/implementation`](../implementation/CLIENT.md).
+- The [live verification issue](https://github.com/knightfall/scaleset.NET/issues/50)
+  tracks additional authentication and recovery scenarios.
 
 Re-run the build, tests, and matching canary when changing a supported path.

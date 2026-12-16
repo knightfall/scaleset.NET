@@ -69,22 +69,27 @@ ECS-hosted controller can provision runner tasks in a configured ECS cluster.
 GitHub credentials (App or PAT) authorize GitHub API calls; the controller's
 IAM role authorizes AWS operations.
 
+The planned deployment uses CDK v2 in TypeScript, Parameter Store for
+settings, and Secrets Manager for runtime credential refresh. Operational
+settings take effect on restart. The [AWS listener handoff](docs/product/LISTENER-EXTENSIBILITY.md#10-aws-t09-handoff)
+records the original candidate packages and integration assumptions.
+
 ## Documentation
 
 - [Alpha release notes](docs/releases/0.1.0-alpha.2.md)
 - [Runtime performance and benchmarks](docs/performance.md)
 - [Publishing and provenance verification](docs/releases/PUBLISHING.md)
 - [Security policy](SECURITY.md)
-- [Product roadmap](docs/product/ROADMAP.md)
-- [Product decisions](docs/product/DECISIONS.md)
-- [GitHub protocol contract](docs/product/GITHUB-PROTOCOL.md)
-- [Observability and configuration](docs/product/OBSERVABILITY-CONFIGURATION.md)
-- [Verification evidence](docs/product/VERIFICATION.md)
-- [Docker provider](docs/implementation/DOCKER-PROVIDER.md)
+- [Usage and credential setup](docs/usage.md)
+- [Docker provider](src/ScaleSet.Providers.Docker/README.md)
 - [Docker deployment](docs/implementation/DOCKER-DEPLOYMENT.md)
-- [GitHub client and listener](docs/implementation/CLIENT.md)
-- [Implementation status](docs/implementation/WORK-STATE.md)
-- [Go reference source notes](docs/reference/actions-scaleset/ARCHITECTURE.md)
+
+### Engineering references
+
+- [Product decisions and shutdown behavior](docs/product/DECISIONS.md)
+- [GitHub protocol contract](docs/product/GITHUB-PROTOCOL.md)
+- [Listener checkpoints and recovery](docs/product/LISTENER-EXTENSIBILITY.md)
+- [Verification evidence and coverage limits](docs/product/VERIFICATION.md)
 
 ## Development
 
@@ -115,4 +120,6 @@ dotnet run --project src/ScaleSet.Autoscaler -- run
 GitHub or Docker side effects. `telemetry-smoke` emits logs, traces, and
 metrics to the configured OTLP receiver; verify receipt at that receiver. It
 does not require GitHub credentials. `run` starts the autoscaler and health
-endpoints. See the [observability and configuration guide](docs/product/OBSERVABILITY-CONFIGURATION.md).
+endpoints. See the [Docker deployment guide](docs/implementation/DOCKER-DEPLOYMENT.md#runtime-telemetry)
+for telemetry and the [Compose environment example](examples/docker-compose/.env.example)
+for configuration.

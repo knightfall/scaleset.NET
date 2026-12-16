@@ -5,7 +5,7 @@ The .NET client and listener implement the listed GitHub API and message
 contracts for the currently supported GitHub.com and GitHub Enterprise Cloud
 targets. Deterministic wire/fake-handler tests cover these behaviors; they do
 not establish live GitHub workflow compatibility. See the
-[client verification evidence](../implementation/CLIENT.md).
+[verification evidence](VERIFICATION.md).
 
 ## URL and credential domains
 
